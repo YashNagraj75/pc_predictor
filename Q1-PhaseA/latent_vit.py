@@ -10,7 +10,9 @@ GROUP = 50                                       # eval_masks: one mask shape pe
 CONDS = {"clean": ("none", 0.0), "ctx_drop25": ("none", 0.25), "ctx_drop50": ("none", 0.5), "noise": ("noise", 0.0), "square": ("square", 0.0)}
 DBINS = (1.01, 1.5, 2.1, 3.1, 99.0)              # distance (patch units) of a target patch to the nearest visible context patch
 CUTS = (0.5, 0.8, 0.95, 1.0)                     # PC bands: cumulative share of centred target variance
-PC_ARMS = ("epc_alm_k4", "epc_alm_blk4", "epc_k4", "spc_u1")
+ARCH = os.environ.get("ARCH", "vit")             # vit: transformer predictors (runs_vit/stageA); resnet: runs_vit/stageA_rn
+PC_ARMS = ("epc_alm_k4", "epc_alm_blk4", "epc_k4", "spc_u1") if ARCH == "vit" else ("epc_alm_blk4", "spc_u1")
+NEED_S0 = {"epc_alm_k4", "epc_alm_blk4", "epc_k4"}  # arms whose seed 0 must exist (spc_u1 is optional)
 SHA = subprocess.run(["git", "rev-parse", "--short", "HEAD"], capture_output=True, text=True, cwd=os.path.dirname(os.path.abspath(__file__))).stdout.strip()
 
 
@@ -38,6 +40,13 @@ def readable(path):
 # distance under uniform attention over context, entropy over valid keys] (valid target queries), and per layer the norm of
 # the context keys' value contribution to the target rows relative to the residual stream.  One image, one target block.
 def forward_instr(p, ctx, cidx, cvalid, tidx, tvalid, g):
+    if hasattr(p, "embed_m"):                    # ResNet predictor: no attention; states pooled over the valid target positions
+        h = p.embed_m(ctx, cidx, cvalid, tidx, tvalid); hs = [h]
+        for j in range(p.n_sub):
+            h = h + p.scale * p.f(j, h, None); hs.append(h)
+        w = tvalid.astype(jnp.float32); nw = jnp.maximum(jnp.sum(w), 1.0)
+        pooled = jnp.stack([jnp.sum(x[tidx] * w[:, None], 0) / nw for x in hs])
+        return p.head_at(h, tidx), pooled, jnp.zeros((1, 1, 4)), jnp.zeros((1,))
     kvalid = jnp.concatenate([cvalid, tvalid]); NC, nt = cidx.shape[0], tidx.shape[0]
     pos = jnp.concatenate([cidx, tidx]); rc = jnp.stack([pos // g, pos % g], -1).astype(jnp.float32)
     dist = jnp.sqrt(jnp.sum((rc[:, None] - rc[None]) ** 2, -1))[NC:]                    # (nt, N) from target queries
@@ -295,7 +304,7 @@ def analyse(run, pred, enc, tenc, vc, Xev, Xknn, U, bands, states_path, bs=200):
 
 
 def main():
-    root, outd = sys.argv[1], sys.argv[2]; depths = [int(x) for x in sys.argv[3:]] or [10, 6]
+    root, outd = sys.argv[1], sys.argv[2]; depths = [int(x) for x in sys.argv[3:]] or ([10, 6] if ARCH == "vit" else [20, 12])
     st = os.path.join(outd, "states"); os.makedirs(st, exist_ok=True)
     vc, enc, tenc, _ = A.load_encoders(os.path.join(root, "Q1-PhaseA", A.V0_DIR))
     Xtr, ytr, Xte, yte = D.load_cifar10(root=os.path.join(root, "data"), n_train=-1, n_test=2000, seed=0)
@@ -316,7 +325,7 @@ def main():
     cf = os.path.join(outd, "ctx_floor.json")
     if not readable(cf):
         Ft, Fr = ctx_feats(Xte), ctx_feats(Xknn); r = V.knn_both(Fr, yknn, Ft, yte); r["ridge"] = ridge_probe(Fr, yknn, Ft, yte); dump(r, cf)
-    SA = os.path.join(root, "Q1-PhaseA/runs_vit/stageA")
+    SA = os.path.join(root, "Q1-PhaseA/runs_vit/stageA" + ("_rn" if ARCH == "resnet" else ""))
     for depth in depths:
         bp = {}
         for d in glob.glob(f"{SA}/bp_d{depth}_lr*_e25_full_s*"):
@@ -335,7 +344,7 @@ def main():
                     and "nmse_cal_cleanalpha" in ev.get("noise", {}) and "knn" in ev.get("knn_pred", {})
                 if not ok: print("SKIP incomplete or non-finite run", os.path.basename(d), flush=True); continue
                 assert s not in bys, (arm, depth, s, d, bys.get(s)); bys[s] = d
-            if 0 not in bys and arm != "spc_u1":
+            if 0 not in bys and arm in NEED_S0:
                 raise SystemExit(f"missing {arm} d{depth} seed 0")
             for s in sorted(bys):
                 runs.append((os.path.basename(bys[s]), arm, s)); pc_lrs.add(json.load(open(bys[s] + "/report.json"))["cfg"]["lr"])
@@ -349,7 +358,7 @@ def main():
             if old and old.get("sha") == SHA and os.path.exists(os.path.join(st, name + ".npy")): continue
             t0 = time.time()
             if arm == "init":
-                a = A.ACfg(arm="bp", depth=depth, seed=0); pred = A.make_predictor(vc, a); rep = None
+                a = A.ACfg(arm="bp", depth=depth, seed=0, arch=ARCH); pred = A.make_predictor(vc, a); rep = None
             else:
                 rep = json.load(open(os.path.join(SA, name, "report.json"))); cfg = rep["cfg"]
                 a = A.ACfg(**{k: v for k, v in cfg.items() if k in A.ACfg.__dataclass_fields__})
@@ -357,7 +366,8 @@ def main():
             res, per = analyse(name, pred, enc, tenc, vc, Xte, Xknn, U, bands, os.path.join(st, name + ".npy"))
             Ste, Str, Fk, Fev = res.pop("_probe_inputs")
             res["knn_pred"] = V.knn_both(Fk, yknn, Fev, yte[:len(Fev)]); res["node_probes"] = node_probes(Ste, Str, yte, yknn)
-            res.update(arm=arm, depth=depth, seed=seed, lr=(a.lr if arm != "init" else None), sha=SHA, sec=round(time.time() - t0), bands=[list(b) for b in bands])
+            assert getattr(a, "arch", "vit") == ARCH, (name, a.arch, ARCH)
+            res.update(arch=ARCH, arm=arm, depth=depth, seed=seed, lr=(a.lr if arm != "init" else None), sha=SHA, sec=round(time.time() - t0), bands=[list(b) for b in bands])
             if rep:
                 dev = {c: abs(res["conds"][c]["nmse"] - rep["eval"][c]["nmse"]) / rep["eval"][c]["nmse"] for c in CONDS}
                 dev["noise_cal_cleanalpha"] = abs(res["conds"]["noise"]["noise"]["nmse_cal_cleanalpha"] - rep["eval"]["noise"]["nmse_cal_cleanalpha"]) / rep["eval"]["noise"]["nmse_cal_cleanalpha"]
