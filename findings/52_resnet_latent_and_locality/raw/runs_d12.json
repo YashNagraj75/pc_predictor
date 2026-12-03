@@ -1,0 +1,1 @@
+{"sha": "f9a12a7", "runs": [["bp_d12_lr3e-3_e25_full_s0", "bp", 0], ["bp_d12_lr3e-3_e25_full_s1", "bp", 1], ["bp_d12_lr3e-3_e25_full_s2", "bp", 2], ["bp_d12_lr3e-3_e25_full_s3", "bp", 3], ["bp_d12_lr3e-3_e25_full_s4", "bp", 4], ["epc_alm_blk4_d12_lr3e-3_e25_full_s0_T20g12", "epc_alm_blk4", 0], ["spc_u1_d12_lr3e-3_e25_full_s0_T20g12", "spc_u1", 0], ["init_d12_s0", "init", 0]]}
