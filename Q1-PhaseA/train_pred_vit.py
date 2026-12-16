@@ -45,6 +45,8 @@ def adam_state(ost):                             # the optimiser's Adam state (c
 #   rho = max(1, lambda/4) with lambda the same output gain ePC uses (E7 = epc_alm_blk4 with states in place of errors).
 # A fixed-rho arm never uses the gain (logged only); its k entry is a placeholder.
 FIXED_RHO = {"epc_alm_r1": 1.0, "epc_r1": 1.0, "epc_alm_r1e3": 1000.0}
+# epc_alm_rfix (rho review B3): ePC + multipliers at a fixed rho = --fixed-rho, chosen by the pre-registered screen (rho_screen.py)
+ARMS["epc_alm_rfix"] = (1.0, 1.0)
 ARMS.update({"epc_alm_r1": (1.0, 1.0), "epc_r1": (1.0, 0.0), "epc_alm_r1e3": (1.0, 1.0), "spc_alm_blk4": (4.0, 1.0)})
 BLOCK.add("spc_alm_blk4")
 SPC_METH = SPC | {"spc_alm_blk4"}                # state relaxation (vit_epc.spc_one); only SPC itself has rho fixed at 1
@@ -69,8 +71,8 @@ method_of = lambda arm: "bp" if ARMS[arm][0] is None else ("spc" if arm in SPC_M
 
 def stop_due(log, thr, win):                     # pre-registered stop rule: median per-leaf credit cosine to BP < thr over win steps
     start = None
-    for r in log:
-        if "leaf_cos" not in r:
+    for r in log:                                # only the 200-step grid: a resume's extra row must not change the verdict
+        if "leaf_cos" not in r or r["step"] % LOG_EVERY:
             continue
         if float(np.median(r["leaf_cos"])) < thr:
             start = r["step"] if start is None else start
@@ -102,6 +104,7 @@ class ACfg:
     deadline_min: float = 0.0    # >0: checkpoint and exit 75 before this many wall minutes (host run limit)
     stop_cos: float = 0.0        # >0: pre-registered stop rule (rho ablation): median leaf credit cosine < stop_cos ...
     stop_window: int = 1000      # ... for this many consecutive steps -> stop, evaluate, report stopped_at
+    fixed_rho: float = 0.0       # epc_alm_rfix only: its fixed rho
     arch: str = "vit"            # vit: transformer predictor (depth = blocks); resnet: conv ResNet (depth = residual blocks)
     epoch_ckpts: int = 0         # 1: also keep the predictor at the end of every epoch in <out>/epochs/epNN.eqx (tier 1)
     log_gain: int = 0            # 1: log the output gain at every log step for BP arms too (tier 1; BP never uses it)
@@ -330,7 +333,7 @@ def run(a, out_dir):
     src = ck if os.path.exists(ck) else (ckp if os.path.exists(ckp) else None)
     if src:                                      # rho and the last gain are restored, so a resumed run is exact
         prev = json.load(open(logf)) if os.path.exists(logf) else {"cfg": dc.asdict(a), "log": []}
-        same = lambda d: {"arch": "vit", "epoch_ckpts": 0, "log_gain": 0, "early_every": 0, "sched_steps": 0, "pert_file": "", "stop_cos": 0.0, "stop_window": 1000,
+        same = lambda d: {"arch": "vit", "epoch_ckpts": 0, "log_gain": 0, "early_every": 0, "sched_steps": 0, "pert_file": "", "stop_cos": 0.0, "stop_window": 1000, "fixed_rho": 0.0,
                           **{x: y for x, y in d.items() if x not in ("max_steps", "deadline_min")}}   # older checkpoints: defaults
         assert same(prev["cfg"]) == same(dc.asdict(a)), "config changed since the checkpoint"
         (state, r_, g_), st = eqx.tree_deserialise_leaves(src, ((state, jnp.float32(0), jnp.zeros(3)), jnp.int32(0)))
@@ -360,9 +363,10 @@ def run(a, out_dir):
         ctx, Y = encode(enc, tenc, imgs, imgs, cidx, cvalid, tidx, vc)
         if k is not None and gain_due(it):
             gs = tuple(float(x) for x in gain_stats(pred, ctx, cidx, cvalid, tidx, tvalid))
-            if not np.all(np.isfinite(gs)) and a.arm not in SPC and a.arm not in FIXED_RHO:   # these never use the gain (review ORCH F5)
+            fixed = a.arm in FIXED_RHO or a.arm == "epc_alm_rfix"
+            if not np.all(np.isfinite(gs)) and a.arm not in SPC and not fixed:   # these never use the gain (review ORCH F5)
                 return diverged(it, "non-finite gain")
-            rho = 1.0 if a.arm in SPC else FIXED_RHO[a.arm] if a.arm in FIXED_RHO else max(1.0, gs[1] / k)
+            rho = 1.0 if a.arm in SPC else FIXED_RHO[a.arm] if a.arm in FIXED_RHO else a.fixed_rho if a.arm == "epc_alm_rfix" else max(1.0, gs[1] / k)
         key = jax.random.fold_in(jax.random.PRNGKey(777 + a.seed), it)
         if a.arm in OU:
             pred, ost, en, zz = stepf(pred, ost, ctx, cidx, cvalid, tidx, tvalid, Y, jnp.float32(rho), key, state[2]); state = (pred, ost, zz)
@@ -432,4 +436,5 @@ if __name__ == "__main__":
     ap.add_argument("--out", required=True)
     ns = vars(ap.parse_args()); out = ns.pop("out")
     a = ACfg(**ns); assert a.arm in ARMS, a.arm
+    assert (a.arm == "epc_alm_rfix") == (a.fixed_rho > 0), "epc_alm_rfix needs --fixed-rho > 0 (and only it)"
     sys.exit(0 if run(a, out) is not None else 3)
