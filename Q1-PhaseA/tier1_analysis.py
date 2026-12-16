@@ -170,7 +170,7 @@ def mode_pcdev(vc, enc, tenc, Xtr):
     systematic fraction).  Also 8 batches of 32 images (the training logs' credit batch): the per-group cosine as the logs
     compute it, for the gate P0(c) against the late-third logged values and the through-training calibration."""
     out, rng = {}, np.random.default_rng(4242)
-    mk = lambda n: [(lambda idx: (lambda imgs, m: (A.encode(enc, tenc, imgs, imgs, *m, vc), m))(
+    mk = lambda n: [(lambda idx: (lambda imgs, m: (A.encode(enc, tenc, imgs, imgs, m[0], m[1], m[2], vc), m))(
         jnp.asarray(V.standardise(V.augment(rng, Xtr[idx]))), tuple(jnp.asarray(x) for x in V.sample_masks(rng, n, vc))))(
         rng.choice(len(Xtr), n, replace=False)) for _ in range(8)]
     big, small = mk(256), mk(32)
