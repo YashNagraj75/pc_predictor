@@ -137,9 +137,15 @@ def gain(p, ctx, cidx, cvalid, tidx, tvalid, gn_iters=50):
 def _relax(method, p, ctx, cidx, cvalid, tidx, tvalid, Y, rho, alpha, T, c, gn_iters=12, rho_rel=0.0, hv_iters=20):
     if method == "epc":
         one = lambda *a: epc_core(*a, gn_iters=gn_iters, rho_rel=rho_rel)
-    else:
-        assert rho_rel == 0.0, "per-block rho is implemented for ePC only"
+    elif rho_rel == 0.0:
         one = lambda *a: spc_one(*a, hv_iters=hv_iters) + (jnp.asarray(rho, jnp.float32),)
+    else:                                        # state relaxation with ePC's per-block rule (rho ablation S2): this block's
+        def one(p_, cx, ci, cv, ti, tv, y, rho_, al, T_, c_):   # own gain, as epc_core measures it, then rho = max(1, gain/k)
+            kv, row, tm = _masks(cv, tv, p_)
+            f = lambda e: _head(p_, states_from_errors(p_, cx, ci, cv, ti, tv, e)[-1], ti) * tm
+            lam = _gn_max(f, jnp.zeros((p_.n_sub, kv.shape[0], p_.pos.shape[-1])), gn_iters)
+            rb = jax.lax.stop_gradient(jnp.maximum(1.0, lam / rho_rel)).astype(jnp.float32)
+            return spc_one(p_, cx, ci, cv, ti, tv, y, rb, al, T_, c_, hv_iters=hv_iters) + (rb,)
     inner = lambda ti, tv, y: one(p, ctx, cidx, cvalid, ti, tv, y, rho, alpha, T, c)
     return jax.vmap(inner)(tidx, tvalid, Y)       # over the K target blocks of one image; rho per block last
 

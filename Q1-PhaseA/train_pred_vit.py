@@ -39,6 +39,15 @@ PRECOND_FROM, ADAM_B2, ADAM_EPS = 200, 0.999, 1e-8
 def adam_state(ost):                             # the optimiser's Adam state (count, mu, nu)
     return next(x for x in jax.tree_util.tree_leaves(ost, is_leaf=lambda x: isinstance(x, optax.ScaleByAdamState))
                 if isinstance(x, optax.ScaleByAdamState))
+# Precision (rho) ablation (2026-12-16; wiki: Method - Precision rho ablation).  Cells of the ablation table:
+#   E1 epc_alm_r1: ePC + multipliers, rho fixed at 1      E2 epc_r1: ePC, no multipliers, rho fixed at 1
+#   E3 epc_alm_r1e3: ePC + multipliers, rho fixed at 1e3  S2 spc_alm_blk4: state relaxation + multipliers, per-prediction
+#   rho = max(1, lambda/4) with lambda the same output gain ePC uses (E7 = epc_alm_blk4 with states in place of errors).
+# A fixed-rho arm never uses the gain (logged only); its k entry is a placeholder.
+FIXED_RHO = {"epc_alm_r1": 1.0, "epc_r1": 1.0, "epc_alm_r1e3": 1000.0}
+ARMS.update({"epc_alm_r1": (1.0, 1.0), "epc_r1": (1.0, 0.0), "epc_alm_r1e3": (1.0, 1.0), "spc_alm_blk4": (4.0, 1.0)})
+BLOCK.add("spc_alm_blk4")
+SPC_METH = SPC | {"spc_alm_blk4"}                # state relaxation (vit_epc.spc_one); only SPC itself has rho fixed at 1
 
 
 def leaf_groups(pred):                           # group of every inexact leaf, in tree_flatten order; None = never trained
@@ -55,7 +64,19 @@ def leaf_groups(pred):                           # group of every inexact leaf, 
         else:
             assert names[0] in ("norm", "out"), names; out.append("head")
     return out
-method_of = lambda arm: "bp" if ARMS[arm][0] is None else ("spc" if arm in SPC else "epc")
+method_of = lambda arm: "bp" if ARMS[arm][0] is None else ("spc" if arm in SPC_METH else "epc")
+
+
+def stop_due(log, thr, win):                     # pre-registered stop rule: median per-leaf credit cosine to BP < thr over win steps
+    start = None
+    for r in log:
+        if "leaf_cos" not in r:
+            continue
+        if float(np.median(r["leaf_cos"])) < thr:
+            start = r["step"] if start is None else start
+        else:
+            start = None
+    return start is not None and log[-1]["step"] - start >= win
 LOG_EVERY, EVAL_SEED = 200, 12345
 gain_due = lambda it: it % 10 == 0 if it < 500 else it % 50 == 0
 V0_DIR = "runs_vit/v0_d6_s0"
@@ -79,6 +100,8 @@ class ACfg:
     warmup_epochs: int = 1
     max_steps: int = 0           # >0: stop early (smoke); schedule unchanged
     deadline_min: float = 0.0    # >0: checkpoint and exit 75 before this many wall minutes (host run limit)
+    stop_cos: float = 0.0        # >0: pre-registered stop rule (rho ablation): median leaf credit cosine < stop_cos ...
+    stop_window: int = 1000      # ... for this many consecutive steps -> stop, evaluate, report stopped_at
     arch: str = "vit"            # vit: transformer predictor (depth = blocks); resnet: conv ResNet (depth = residual blocks)
     epoch_ckpts: int = 0         # 1: also keep the predictor at the end of every epoch in <out>/epochs/epNN.eqx (tier 1)
     log_gain: int = 0            # 1: log the output gain at every log step for BP arms too (tier 1; BP never uses it)
@@ -307,7 +330,7 @@ def run(a, out_dir):
     src = ck if os.path.exists(ck) else (ckp if os.path.exists(ckp) else None)
     if src:                                      # rho and the last gain are restored, so a resumed run is exact
         prev = json.load(open(logf)) if os.path.exists(logf) else {"cfg": dc.asdict(a), "log": []}
-        same = lambda d: {"arch": "vit", "epoch_ckpts": 0, "log_gain": 0, "early_every": 0, "sched_steps": 0, "pert_file": "",
+        same = lambda d: {"arch": "vit", "epoch_ckpts": 0, "log_gain": 0, "early_every": 0, "sched_steps": 0, "pert_file": "", "stop_cos": 0.0, "stop_window": 1000,
                           **{x: y for x, y in d.items() if x not in ("max_steps", "deadline_min")}}   # older checkpoints: defaults
         assert same(prev["cfg"]) == same(dc.asdict(a)), "config changed since the checkpoint"
         (state, r_, g_), st = eqx.tree_deserialise_leaves(src, ((state, jnp.float32(0), jnp.zeros(3)), jnp.int32(0)))
@@ -320,7 +343,7 @@ def run(a, out_dir):
     stop = a.max_steps if a.max_steps > 0 else total
     commit = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
     rc = np.random.default_rng([a.seed, 99]); Xcr = Xtr[:32]; cr = V.sample_masks(rc, 32, vc)   # fixed credit batch (train images)
-    t0, epoch, perm, ep_t = time.time(), -1, None, None
+    t0, epoch, perm, ep_t, stopped = time.time(), -1, None, None, 0
 
     def diverged(it, why):
         V.save_json(os.path.join(out_dir, "diverged.json"), {"step": it, "why": why, "cfg": dc.asdict(a), "commit": commit})
@@ -337,9 +360,9 @@ def run(a, out_dir):
         ctx, Y = encode(enc, tenc, imgs, imgs, cidx, cvalid, tidx, vc)
         if k is not None and gain_due(it):
             gs = tuple(float(x) for x in gain_stats(pred, ctx, cidx, cvalid, tidx, tvalid))
-            if not np.all(np.isfinite(gs)) and a.arm not in SPC:   # spc never uses the gain (review ORCH F5)
+            if not np.all(np.isfinite(gs)) and a.arm not in SPC and a.arm not in FIXED_RHO:   # these never use the gain (review ORCH F5)
                 return diverged(it, "non-finite gain")
-            rho = 1.0 if a.arm in SPC else max(1.0, gs[1] / k)
+            rho = 1.0 if a.arm in SPC else FIXED_RHO[a.arm] if a.arm in FIXED_RHO else max(1.0, gs[1] / k)
         key = jax.random.fold_in(jax.random.PRNGKey(777 + a.seed), it)
         if a.arm in OU:
             pred, ost, en, zz = stepf(pred, ost, ctx, cidx, cvalid, tidx, tvalid, Y, jnp.float32(rho), key, state[2]); state = (pred, ost, zz)
@@ -376,6 +399,8 @@ def run(a, out_dir):
             log.append(row); print(json.dumps(row), flush=True)
             if not np.isfinite(loss):
                 return diverged(it + 1, "non-finite loss")
+            if a.stop_cos > 0 and stop_due(log, a.stop_cos, a.stop_window):   # fails to train: evaluate as it stands, mark it
+                stopped = it + 1; print("STOP RULE at step", stopped, flush=True); break
         if (it + 1) % spe == 0 or it + 1 == stop:   # checkpoint every epoch: log first, then the checkpoint
             if not np.isfinite(float(V.masked_mse(predict(pred, ctx, cidx, cvalid, tidx, tvalid), Y, tvalid))):
                 return diverged(it + 1, "non-finite loss at checkpoint")
@@ -394,7 +419,7 @@ def run(a, out_dir):
     np.savez_compressed(os.path.join(out_dir, "per_image.npz"), **per)
     eqx.tree_serialise_leaves(os.path.join(out_dir, "predictor.eqx"), state[0])
     V.save_json(os.path.join(out_dir, "report.json"), {"cfg": dc.asdict(a), "commit": commit, "v0_commit": meta.get("commit"),
-                                                       "v0_sha256": meta.get("sha256"), "steps": stop, "eval_split": a.split, "eval": res, "floor_untrained": floor,
+                                                       "v0_sha256": meta.get("sha256"), "steps": stop, "eval_split": a.split, "eval": res, "floor_untrained": floor, "stopped_at": stopped,
                                                        "eval_note": "eval images un-augmented; targets from clean images; per-image sums in per_image.npz (err, Y2, PY, P2) for paired bootstrap", "log": log})
     print("RESULT", json.dumps(res), flush=True)
     return res
