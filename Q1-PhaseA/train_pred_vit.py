@@ -18,6 +18,10 @@ BLOCK = {"epc_alm_blk4", "epc_alm_blk2", "epc_alm_blk1"}
 # (rho fixed at 1, never gain-relative), no multipliers, same T and lr selection.  Gain and credit are still logged.
 ARMS["spc_u1"] = (1.0, 0.0)
 SPC = {"spc_u1"}
+# bp_gn99 (tier 1, 2026-12-16): BP whose gradient gets isotropic Gaussian noise before the optimiser, scaled so that the noisy
+# gradient has cosine GNOISE[arm] with the true one (PC's update has cosine ~0.99 with BP's); control for "a different solution".
+GNOISE = {"bp_gn99": 0.99}
+ARMS["bp_gn99"] = (None, 0.0)
 method_of = lambda arm: "bp" if ARMS[arm][0] is None else ("spc" if arm in SPC else "epc")
 LOG_EVERY, EVAL_SEED = 200, 12345
 gain_due = lambda it: it % 10 == 0 if it < 500 else it % 50 == 0
@@ -43,6 +47,8 @@ class ACfg:
     max_steps: int = 0           # >0: stop early (smoke); schedule unchanged
     deadline_min: float = 0.0    # >0: checkpoint and exit 75 before this many wall minutes (host run limit)
     arch: str = "vit"            # vit: transformer predictor (depth = blocks); resnet: conv ResNet (depth = residual blocks)
+    epoch_ckpts: int = 0         # 1: also keep the predictor at the end of every epoch in <out>/epochs/epNN.eqx (tier 1)
+    log_gain: int = 0            # 1: log the output gain at every log step for BP arms too (tier 1; BP never uses it)
 
 
 def load_encoders(v0_dir=V0_DIR):
@@ -89,11 +95,21 @@ def make_step(a, opt):
     meth = method_of(a.arm)
     rr = float(k) if a.arm in BLOCK else 0.0
 
+    cn = GNOISE.get(a.arm, 0.0)
+
     @eqx.filter_jit
-    def step(pred, ost, ctx, cidx, cvalid, tidx, tvalid, Y, rho):
+    def step(pred, ost, ctx, cidx, cvalid, tidx, tvalid, Y, rho, key):
         out = P.grads(pred, ctx, cidx, cvalid, tidx, tvalid, Y, meth, rho=rho, alpha=alpha, T=a.T, chunk=a.chunk, gn_iters=a.gn_iters,
                       rho_rel=rr, return_rho=rr > 0, hv_iters=a.hv_iters)
         g, en = out[0], (out[2], out[3]) if rr > 0 else out[2]
+        if cn > 0:                               # g + s xi, |s xi| = |g| tan(arccos cn); returns the realised cosine
+            gl, tdef = jax.tree_util.tree_flatten(eqx.filter(g, eqx.is_inexact_array))
+            xi = [jax.random.normal(k_, x.shape, x.dtype) for k_, x in zip(jax.random.split(key, len(gl)), gl)]
+            gnorm = jnp.sqrt(sum(jnp.sum(x ** 2) for x in gl)); xnorm = jnp.sqrt(sum(jnp.sum(z ** 2) for z in xi))
+            s_ = gnorm * jnp.sqrt(1.0 / cn ** 2 - 1.0) / jnp.maximum(xnorm, 1e-30)
+            gn_ = [x + s_ * z for x, z in zip(gl, xi)]
+            en = sum(jnp.sum(x * y) for x, y in zip(gl, gn_)) / (gnorm * jnp.sqrt(sum(jnp.sum(y ** 2) for y in gn_)) + 1e-30)
+            g = eqx.combine(jax.tree_util.tree_unflatten(tdef, gn_), eqx.filter(g, eqx.is_inexact_array, inverse=True))
         upd, ost = opt.update(g, ost, eqx.filter(pred, eqx.is_inexact_array))
         return eqx.apply_updates(pred, upd), ost, en
     return step
@@ -212,7 +228,7 @@ def run(a, out_dir):
     src = ck if os.path.exists(ck) else (ckp if os.path.exists(ckp) else None)
     if src:                                      # rho and the last gain are restored, so a resumed run is exact
         prev = json.load(open(logf)) if os.path.exists(logf) else {"cfg": dc.asdict(a), "log": []}
-        same = lambda d: {"arch": "vit", **{x: y for x, y in d.items() if x not in ("max_steps", "deadline_min")}}   # pre-arch checkpoints are vit
+        same = lambda d: {"arch": "vit", "epoch_ckpts": 0, "log_gain": 0, **{x: y for x, y in d.items() if x not in ("max_steps", "deadline_min")}}   # older checkpoints: defaults
         assert same(prev["cfg"]) == same(dc.asdict(a)), "config changed since the checkpoint"
         (state, r_, g_), st = eqx.tree_deserialise_leaves(src, ((state, jnp.float32(0), jnp.zeros(3)), jnp.int32(0)))
         step0, rho, gs = int(st), float(r_), tuple(float(x) for x in g_)
@@ -242,12 +258,17 @@ def run(a, out_dir):
             if not np.all(np.isfinite(gs)) and a.arm not in SPC:   # spc never uses the gain (review ORCH F5)
                 return diverged(it, "non-finite gain")
             rho = 1.0 if a.arm in SPC else max(1.0, gs[1] / k)
-        pred, ost, en = stepf(pred, ost, ctx, cidx, cvalid, tidx, tvalid, Y, jnp.float32(rho))
+        pred, ost, en = stepf(pred, ost, ctx, cidx, cvalid, tidx, tvalid, Y, jnp.float32(rho), jax.random.fold_in(jax.random.PRNGKey(777 + a.seed), it))
         state = (pred, ost)
         if (it + 1) % LOG_EVERY == 0 or it == step0 or it + 1 == stop:
             loss = float(V.masked_mse(predict(pred, ctx, cidx, cvalid, tidx, tvalid), Y, tvalid))
             row = {"step": it + 1, "loss": loss, "rho": rho, "sec": round(time.time() - t0),
                    "peak_gib": round(jax.devices()[0].memory_stats().get("peak_bytes_in_use", 0) / 2 ** 30, 2)}
+            if k is None and a.log_gain:          # BP never uses the gain; logged for the gain-growth comparison (tier 1)
+                gb_ = tuple(float(x) for x in gain_stats(pred, ctx, cidx, cvalid, tidx, tvalid))
+                row.update({"gain_min": gb_[0], "gain_med": gb_[1], "gain_max": gb_[2]})
+            if a.arm in GNOISE:
+                row["noise_cos"] = float(en)
             if k is not None:
                 row.update({"gain_min": gs[0], "gain_med": gs[1], "gain_max": gs[2]})
                 if a.arm in BLOCK:                   # "rho" above is only the median-rule reference; these are the rho the step used
@@ -275,6 +296,9 @@ def run(a, out_dir):
                 V.save_ckpt(ck, (state, jnp.float32(rho), jnp.asarray(gs, jnp.float32)), it + 1)
             except AssertionError as e:
                 return diverged(it + 1, str(e))
+            if a.epoch_ckpts and (it + 1) % spe == 0:
+                os.makedirs(os.path.join(out_dir, "epochs"), exist_ok=True)
+                eqx.tree_serialise_leaves(os.path.join(out_dir, "epochs", f"ep{(it + 1) // spe:02d}.eqx"), state[0])
             now = time.time(); ep = (now - ep_t) if ep_t else 0.0; ep_t = now
             if a.deadline_min > 0 and it + 1 < stop and (now - t0 + 1.5 * ep) / 60 > a.deadline_min:
                 print("DEADLINE checkpointed at step", it + 1, flush=True); sys.exit(75)
