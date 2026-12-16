@@ -9,7 +9,8 @@ import data as D, vit_ijepa as V, train_pred_vit as A, train_joint as TJ
 #   python gate_joint.py run <root> <dir>      (once on the GPU, once with JAX_PLATFORMS=cpu)
 #   python gate_joint.py compare <gpu_dir> <cpu_dir>
 # Pass: BP's joint gradient equals jax's gradient of V.loss_fn (cos > 0.9999, norm ratio within 1e-3) on the GPU, and every
-# gradient agrees between GPU and CPU to relative 1e-4 (the stage-A gate's threshold).
+# gradient agrees between GPU and CPU to relative 1e-4 (the stage-A gate's threshold); PC's encoder and predictor gradients,
+# which add a relaxation and the encoder backward on top, to relative 1e-3 with cosine > 0.9999 (pre-registered 2026-12-16).
 def run(root, out, depth=10):
     RV = os.path.join(root, "Q1-PhaseA/runs_vit"); vc, enc, tenc, _ = A.load_encoders(os.path.join(RV, "v0_d6_s0"))
     Xtr = D.load_cifar10(root=os.path.join(root, "data"), n_train=-1, n_test=-1, seed=0)[0]
@@ -36,8 +37,10 @@ def compare(g, c):
         a, b = G[f"bp_{k}"], G[f"ref_{k}"]; cos = float(a @ b / np.linalg.norm(a) / np.linalg.norm(b)); r = float(np.linalg.norm(a) / np.linalg.norm(b))
         print(f"BP {k} vs grad(loss_fn): cos {cos:.7f} ratio {r:.7f}"); bad += [] if cos > 0.9999 and abs(r - 1) < 1e-3 else [f"bp_{k} vs loss_fn"]
     for k in G.files:
-        rel = float(np.linalg.norm(G[k] - C[k]) / max(np.linalg.norm(C[k]), 1e-30)); print(f"{k}: GPU vs CPU rel {rel:.2e}")
-        bad += [] if rel < 1e-4 else [f"{k} GPU vs CPU {rel:.1e}"]
+        rel = float(np.linalg.norm(G[k] - C[k]) / max(np.linalg.norm(C[k]), 1e-30)); cs = float(G[k] @ C[k] / np.linalg.norm(G[k]) / np.linalg.norm(C[k]))
+        tl = 1e-3 if k.startswith("pc_") else 1e-4      # pre-registered (user 2026-12-16): PC's two gradients 1e-3 and cos > 0.9999
+        print(f"{k}: GPU vs CPU rel {rel:.2e} cos {cs:.7f} (bound {tl:g})")
+        bad += [] if rel < tl and (cs > 0.9999 or not k.startswith("pc_")) else [f"{k} GPU vs CPU {rel:.1e}"]
     print("GATE_JOINT", "PASS" if not bad else f"FAIL {bad}"); return not bad
 
 
