@@ -20,12 +20,25 @@ ARMS["spc_u1"] = (1.0, 0.0)
 SPC = {"spc_u1"}
 # Tier-1 controls (2026-12-16) for "PC reaches a different solution".  The fixed positional table is never perturbed.
 #   bp_gn99: BP + isotropic iid Gaussian noise, scaled so the noisy gradient has cosine 0.99 with the true one.
-#   bp_ou:   BP + a persistent perturbation shaped like PC's measured deviation: per parameter group G (PC node j, embed, head)
-#            an Ornstein-Uhlenbeck direction z_G (correlation a per step) scaled to s_G |g_G|, with s_G and a read from
-#            --pert-file (written by tier1_analysis.py pcdev from PC's measured deviation at its final weights).
+#   bp_ou:   BP + a perturbation sized like PC's measured deviation, in the optimiser's (Adam) metric (rev 3, design review
+#            R1-R3).  Per parameter group G (PC node j, embed, head), in the preconditioned coordinates u = g / D with
+#            D = sqrt(v_hat) + eps (the optimiser's own bias-corrected second moment before this step; D = 1 for the first
+#            PRECOND_FROM steps while v_hat settles), the perturbation is orthogonal-in-expectation to u_G with norm
+#            s_G |u_G|, so its Adam-metric cosine with g is 1 / sqrt(1 + s_G^2) = PC's measured c_G.  Its direction is
+#            sqrt(f) x a persistent Ornstein-Uhlenbeck part (correlation time tau_sys steps) + sqrt(1 - f) x a fresh iid part,
+#            f = the systematic fraction of PC's deviation (batch-to-batch consistency).  s_G, f and tau_sys come from
+#            --pert-file (tier1_analysis.py pcdev).  Noise is added before global-norm clipping (both controls).
+# Both controls log the raw cosine (noise_cos) and the Adam-metric cosine with the pre-step v_hat (adam_cos, total and per
+# group), the quantity pcdev measures for PC.
 GNOISE = {"bp_gn99": 0.99}
 OU = {"bp_ou"}
 ARMS["bp_gn99"] = (None, 0.0); ARMS["bp_ou"] = (None, 0.0)
+PRECOND_FROM, ADAM_B2, ADAM_EPS = 200, 0.999, 1e-8
+
+
+def adam_state(ost):                             # the optimiser's Adam state (count, mu, nu)
+    return next(x for x in jax.tree_util.tree_leaves(ost, is_leaf=lambda x: isinstance(x, optax.ScaleByAdamState))
+                if isinstance(x, optax.ScaleByAdamState))
 
 
 def leaf_groups(pred):                           # group of every inexact leaf, in tree_flatten order; None = never trained
@@ -120,7 +133,8 @@ def make_step(a, opt):
 
     cn, ou = GNOISE.get(a.arm, 0.0), a.arm in OU
     if ou:
-        prof = json.load(open(a.pert_file)); ou_a = float(prof["a"]); ou_s = {k_: float(v) for k_, v in prof["scale"].items()}
+        prof = json.load(open(a.pert_file)); ou_s = {k_: float(v) for k_, v in prof["scale"].items()}
+        f_sys = float(np.clip(prof["f_sys"], 0.0, 1.0)); ou_a = math.exp(-1.0 / float(prof["tau_sys_steps"]))
     dot = lambda u, v: sum(jnp.sum(x * y) for x, y in zip(u, v))
     cos = lambda u, v: dot(u, v) / (jnp.sqrt(dot(u, u) * dot(v, v)) + 1e-30)
 
@@ -132,25 +146,31 @@ def make_step(a, opt):
         if cn > 0 or ou:
             grp = leaf_groups(pred); gl, tdef = jax.tree_util.tree_flatten(eqx.filter(g, eqx.is_inexact_array))
             gl = [x if gp is not None else jnp.zeros_like(x) for x, gp in zip(gl, grp)]   # the positional table stays fixed
-            eps = [jax.random.normal(k_, x.shape, x.dtype) if gp is not None else jnp.zeros_like(x)
-                   for k_, x, gp in zip(jax.random.split(key, len(gl)), gl, grp)]
-            if cn > 0:                           # iid: |s xi| = |g| tan(arccos cn)
+            G_ = sorted({gp for gp in grp if gp is not None}); ix = {G: [i for i, gp in enumerate(grp) if gp == G] for G in G_}
+            st_ = adam_state(ost); cnt = st_.count; bc = 1.0 - ADAM_B2 ** jnp.maximum(cnt, 1).astype(jnp.float32)
+            Dm = [jnp.where(cnt >= 1, jnp.sqrt(v / bc) + ADAM_EPS, 1.0) for v in jax.tree_util.tree_leaves(st_.nu)]   # pre-step metric
+            assert len(Dm) == len(gl), (len(Dm), len(gl))
+            k1, k2 = jax.random.split(key)
+            draw = lambda kk: [jax.random.normal(k_, x.shape, x.dtype) if gp is not None else jnp.zeros_like(x)
+                               for k_, x, gp in zip(jax.random.split(kk, len(gl)), gl, grp)]
+            eps = draw(k1)
+            if cn > 0:                           # iid isotropic in raw coordinates: |s xi| = |g| tan(arccos cn) (unchanged)
                 s_ = jnp.sqrt(dot(gl, gl)) * jnp.sqrt(1.0 / cn ** 2 - 1.0) / jnp.maximum(jnp.sqrt(dot(eps, eps)), 1e-30)
                 pert = [s_ * e for e in eps]
-            else:                                # persistent: z <- a z + sqrt(1-a^2) eps; per group |p_G| = s_G |g_G|
-                z = [ou_a * zz + math.sqrt(1.0 - ou_a ** 2) * e for zz, e in zip(z, eps)]; pert = [jnp.zeros_like(x) for x in gl]
-                for G in sorted({gp for gp in grp if gp is not None}):
-                    ii = [i for i, gp in enumerate(grp) if gp == G]
-                    ng = jnp.sqrt(sum(jnp.sum(gl[i] ** 2) for i in ii)); nz = jnp.sqrt(sum(jnp.sum(z[i] ** 2) for i in ii))
+            else:                                # Adam-metric shaped: persistent OU part + fresh iid part, per group
+                assert set(ou_s) == set(G_), (sorted(ou_s), G_)   # a missing group would silently get no perturbation
+                Ds = [jnp.where(cnt >= PRECOND_FROM, d_, 1.0) for d_ in Dm]
+                z = [ou_a * zz + math.sqrt(1.0 - ou_a ** 2) * e for zz, e in zip(z, eps)]; e2 = draw(k2); pert = [jnp.zeros_like(x) for x in gl]
+                for G in G_:
+                    ii = ix[G]; nrm = lambda xs: jnp.maximum(jnp.sqrt(sum(jnp.sum(xs[i] ** 2) for i in ii)), 1e-30)
+                    gu = jnp.sqrt(sum(jnp.sum((gl[i] / Ds[i]) ** 2) for i in ii)); nz, ne = nrm(z), nrm(e2)
                     for i in ii:
-                        pert[i] = ou_s.get(G, 0.0) * ng * z[i] / jnp.maximum(nz, 1e-30)
+                        w = math.sqrt(f_sys) * z[i] / nz + math.sqrt(1.0 - f_sys) * e2[i] / ne
+                        pert[i] = Ds[i] * (ou_s.get(G, 0.0) * gu) * w
             gn_ = [x + p_ for x, p_ in zip(gl, pert)]
-            params = eqx.filter(pred, eqx.is_inexact_array)
-            uc = jax.tree_util.tree_leaves(opt.update(g, ost, params)[0])
+            uc = [x / d_ for x, d_ in zip(gl, Dm)]; un = [x / d_ for x, d_ in zip(gn_, Dm)]
+            en = jnp.stack([cos(gl, gn_), cos(uc, un)] + [cos([uc[i] for i in ix[G]], [un[i] for i in ix[G]]) for G in G_])
             g = eqx.combine(jax.tree_util.tree_unflatten(tdef, gn_), eqx.filter(g, eqx.is_inexact_array, inverse=True))
-            un = jax.tree_util.tree_leaves(opt.update(g, ost, params)[0])
-            tr = [i for i, gp in enumerate(grp) if gp is not None]
-            en = jnp.stack([cos(gl, gn_), cos([uc[i] for i in tr], [un[i] for i in tr])])   # raw cosine; cosine of the Adam updates
         upd, ost = opt.update(g, ost, eqx.filter(pred, eqx.is_inexact_array))
         if ou:
             return eqx.apply_updates(pred, upd), ost, en, z
@@ -275,6 +295,13 @@ def run(a, out_dir):
     state, step0, log, rho, gs = (pred, ost), 0, [], 1.0, (0.0, 0.0, 0.0)
     if a.arm in OU:                              # the OU buffer is part of the checkpointed state (exact resume)
         state = (pred, ost, [jnp.zeros_like(x) for x in jax.tree_util.tree_leaves(eqx.filter(pred, eqx.is_inexact_array))])
+        import hashlib                           # the profile must not change under a run (review ORCH N3)
+        os.makedirs(out_dir, exist_ok=True); pu = os.path.join(out_dir, "pert_used.json")
+        sha = hashlib.sha256(open(a.pert_file, "rb").read()).hexdigest()
+        if os.path.exists(pu):
+            assert json.load(open(pu))["sha256"] == sha, "bp_ou profile changed since this run started"
+        else:
+            V.save_json(pu, {"sha256": sha, "profile": json.load(open(a.pert_file))})
     ck, logf = os.path.join(out_dir, "ckpt.eqx"), os.path.join(out_dir, "train_log.json")
     ckp = ck.replace(".eqx", "_prev.eqx")
     src = ck if os.path.exists(ck) else (ckp if os.path.exists(ckp) else None)
@@ -327,8 +354,9 @@ def run(a, out_dir):
             if k is None and a.log_gain:          # BP never uses the gain; logged for the gain-growth comparison (tier 1)
                 gb_ = tuple(float(x) for x in gain_stats(pred, ctx, cidx, cvalid, tidx, tvalid))
                 row.update({"gain_min": gb_[0], "gain_med": gb_[1], "gain_max": gb_[2]})
-            if a.arm in GNOISE or a.arm in OU:
+            if a.arm in GNOISE or a.arm in OU:     # raw cosine; Adam-metric cosine (pre-step v_hat), total and per group
                 row["noise_cos"], row["adam_cos"] = float(en[0]), float(en[1])
+                row["adam_cos_groups"] = {G: round(float(x), 5) for G, x in zip(sorted({gp for gp in leaf_groups(pred) if gp is not None}), en[2:])}
             if k is not None:
                 row.update({"gain_min": gs[0], "gain_med": gs[1], "gain_max": gs[2]})
                 if a.arm in BLOCK:                   # "rho" above is only the median-rule reference; these are the rho the step used
