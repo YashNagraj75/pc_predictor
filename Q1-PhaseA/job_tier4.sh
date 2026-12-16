@@ -1,54 +1,101 @@
 #!/usr/bin/env bash
-# Tier 4 (2026-12-16): joint encoder fine-tune from V0 + each rule's own stage-A predictor, 10 epochs, PC and BP x seeds 0-1.
-#   bash job_tier4.sh <root> <jobdir>       (A6000; resumable: finished / diverged runs are skipped)
-#   1 GPU-vs-CPU gradient gate (fatal)   2 smoke: 10 steps of each rule incl. the end evaluation (fatal)   3 V0 baseline
-#   4 runs in the order pc s0, bp s0, pc s1, bp s1   5 summary and the pre-registered reading -> <jobdir>/tier4_summary.json
-# Pre-registered reading (fixed before any result): d = target-encoder linear-probe accuracy after - V0 (same code, full
-# 10k test); per rule the mean over seeds; tol = max(0.01, largest seed-to-seed difference of d within a rule).
-#   PC >= BP - tol: "PC's credit trains the encoder as well as BP's";  PC < BP - tol and PC d >= 0: "PC trains the encoder,
-#   less than BP";  PC < BP - tol and PC d < 0: "PC's credit degrades the encoder".  Same rule on centred kNN, reported;
-#   the linear probe decides.  A collapsed or diverged run is reported as such and counts as d = -inf for its rule.
+# Tier 4, hybrid (rev 2 after 3 reviewers, 2026-12-16): joint encoder fine-tune from V0, 10 epochs.  bash job_tier4.sh <root> <jobdir>
+#   0 preflight: every input file present (fatal)   1 GPU-vs-CPU gradient gate (fatal)   2 smoke: 6 + 4 steps of pc and bp with
+#   a resume check, end evaluation on slices (fatal)   3 V0 baseline (probes of both encoders, gate references)   4 runs, each
+#   retried once (it resumes): seeds 0 and 1 of pc, bp, ctrl, bpfpc first, then seed 2 of the four (stop the machine any time
+#   after seed 1: the reading uses the seeds that every arm finished)   5 summary + pre-registered reading -> tier4_summary.json
+#
+# Pre-registered reading (fixed 2026-12-16 before any result; amended after the design review, same day, before any result):
+#   d_X,s = linear-probe accuracy of arm X's target encoder after the run - V0's (same code, full 10k test), seed s.
+#   Seeds used: those finished by all four arms (at least 2, else INCOMPLETE).  tol = max(0.01, largest within-arm seed spread).
+#   Informative only if |mean d_bp - mean d_ctrl| > tol; otherwise "uninformative: BP's own credit does not move the probe
+#   beyond the frozen-encoder control" and nothing is claimed about PC.
+#   Delta_s = d_pc,s - d_bp,s (paired: same batches and masks):
+#     mean Delta > tol and every Delta_s > 0  -> "PC's credit improves the encoder more than BP's"
+#     |mean Delta| <= tol                      -> "no difference larger than tol between PC's and BP's credit was detected"
+#     mean Delta < -tol and every Delta_s < 0 -> "PC's credit trains the encoder less than BP's", qualified against the control
+#                                                (e = d_pc - d_ctrl: > tol improves it / < -tol degrades it / else control level)
+#     otherwise                                -> "mixed across seeds"
+#   A diverged or collapsed pc seed -> "PC's credit destabilises the encoder".  Same rule reported for: bpfpc vs pc (rule vs
+#   start predictor), centred kNN, and the context encoder; the target-encoder linear probe decides.
 set +e; set -u
-P=$(readlink -f "$1"); J=$(readlink -f "$2"); mkdir -p "$J"; cd "$P/Q1-PhaseA" || exit 2
+mkdir -p "$2" || exit 2; P=$(readlink -f "$1"); J=$(readlink -f "$2"); cd "$P/Q1-PhaseA" || exit 2
 export JAX_PLATFORMS=cuda XLA_PYTHON_CLIENT_PREALLOCATE=false NVIDIA_TF32_OVERRIDE=0 XLA_FLAGS=--xla_gpu_enable_triton_gemm=false
 PY="$P/.venv/bin/python"; L="$J/sequence.txt"; O=runs_vit/tier4; mkdir -p $O; FAIL=0
 log() { echo "$(date '+%m-%d %H:%M') [tier4] $*" | tee -a "$L"; }
 exec 8>$O/.job.lock; flock -n 8 || { log "another tier4 job is running"; exit 9; }
-log "start at $(git rev-parse --short HEAD) on $(hostname); $(nvidia-smi --query-gpu=name --format=csv,noheader)"
+log "start at $(git rev-parse --short HEAD) on $(hostname); $(nvidia-smi --query-gpu=name --format=csv,noheader); dirty: $(git status --porcelain -uno | wc -l)"
+miss=0
+for f in runs_vit/v0_d6_s0/{v0_report.json,context_encoder.eqx,target_encoder.eqx} ../data/cifar10/cifar-10-batches-py/{data_batch_1,data_batch_2,data_batch_3,data_batch_4,data_batch_5,test_batch}; do
+  [ -f "$f" ] || { log "missing $f"; miss=1; }; done
+for s in 0 1 2; do for src in bp_d10_lr3e-3_e25_full_s$s epc_alm_blk4_d10_lr3e-3_e25_full_s${s}_T20g12; do for f in report.json predictor.eqx; do
+  [ -f runs_vit/stageA/$src/$f ] || { log "missing stageA/$src/$f"; miss=1; }; done; done; done
+[ $miss -eq 0 ] || exit 7
 ARCH=vit bash job_stageA.sh "$P" "$J" gpugate 10; rc=$?; log "gpu gate rc=$rc"; [ $rc -eq 0 ] || exit 4
-for r in bp pc; do
-  [ -f $O/smoke_$r/report.json ] && continue
-  rm -rf $O/smoke_$r; $PY -W ignore train_joint.py --rule $r --seed 0 --max-steps 10 --root "$P" --out $O/smoke_$r > "$J/smoke_$r.log" 2>&1 || { log "smoke $r failed"; exit 5; }
-  log "smoke $r: $(grep RESULT "$J/smoke_$r.log" | tail -1) $(grep -o '"sec": [0-9]*' "$J/smoke_$r.log" | tail -1)"
+if [ ! -f $O/gate_joint.ok ]; then                # the joint path (input credit, encoder VJP): BP = autodiff, GPU = CPU
+  G=$O/gate_joint; rm -rf $G
+  $PY -W ignore gate_joint.py run "$P" $G/gpu > "$J/gate_joint.log" 2>&1 && ( JAX_PLATFORMS=cpu XLA_FLAGS= $PY -W ignore gate_joint.py run "$P" $G/cpu >> "$J/gate_joint.log" 2>&1 ) \
+    && $PY gate_joint.py compare $G/gpu $G/cpu >> "$J/gate_joint.log" 2>&1; rc=$?; log "joint gate rc=$rc"; [ $rc -eq 0 ] || exit 4; touch $O/gate_joint.ok
+fi
+for a in bp pc; do                               # smoke: 6 steps, then resume to 10 in the same directory
+  [ -f $O/smoke_$a/.ok ] && continue
+  rm -rf $O/smoke_$a; $PY -W ignore train_joint.py --arm $a --seed 0 --max-steps 6 --root "$P" --out $O/smoke_$a > "$J/smoke_$a.log" 2>&1 || { log "smoke $a failed"; exit 5; }
+  rm -f $O/smoke_$a/report.json; $PY -W ignore train_joint.py --arm $a --seed 0 --max-steps 10 --root "$P" --out $O/smoke_$a >> "$J/smoke_$a.log" 2>&1 || { log "smoke $a (resume) failed"; exit 5; }
+  grep -q "RESUME at step 6" "$J/smoke_$a.log" || { log "smoke $a: no resume at step 6"; exit 6; }
+  touch $O/smoke_$a/.ok; log "smoke $a ok: $(grep RESULT "$J/smoke_$a.log" | tail -1)"
 done
 [ -f $O/baseline/baseline.json ] || { $PY -W ignore train_joint.py --baseline --root "$P" --out $O/baseline > "$J/baseline.log" 2>&1; log "baseline rc=$?"; }
-for s in 0 1; do for r in pc bp; do
-  d=$O/${r}_s$s
-  [ -f $d/report.json ] && continue; [ -f $d/diverged.json ] && { log "skip $r s$s: diverged earlier"; continue; }
-  $PY -W ignore train_joint.py --rule $r --seed $s --root "$P" --out $d >> $d.log 2>&1; rc=$?; log "train $r s$s rc=$rc $(grep RESULT $d.log | tail -1)"
-  case $rc in 0|3) ;; *) FAIL=1;; esac
+for s in 0 1 2; do for a in pc bp ctrl bpfpc; do
+  d=$O/${a}_s$s
+  for try in 1 2; do
+    [ -f $d/report.json ] && break; [ -f $d/diverged.json ] && { log "skip $a s$s: diverged"; break; }
+    $PY -W ignore train_joint.py --arm $a --seed $s --root "$P" --out $d >> $d.log 2>&1; rc=$?; log "train $a s$s try $try rc=$rc $(grep RESULT $d.log | tail -1)"
+    [ $rc -eq 0 ] || [ $rc -eq 3 ] && break
+  done
+  [ -f $d/report.json ] || [ -f $d/diverged.json ] || FAIL=1
 done; done
+[ -f $O/baseline/baseline.json ] || { $PY -W ignore train_joint.py --baseline --root "$P" --out $O/baseline >> "$J/baseline.log" 2>&1; log "baseline retry rc=$?"; }
 $PY - $O "$J" >> "$L" 2>&1 <<'PYX'
 import json, math, os, sys
-O, J = sys.argv[1:]; b = json.load(open(f"{O}/baseline/baseline.json"))["gate_v0"]["trained"]; out = {"v0": b, "runs": {}, "reading": {}}
-for r in ("pc", "bp"):
-    for s in (0, 1):
-        d = f"{O}/{r}_s{s}"
+import numpy as np
+O, J = sys.argv[1:]; B = json.load(open(f"{O}/baseline/baseline.json")); ARMS = ("pc", "bp", "ctrl", "bpfpc")
+out = {"v0_target": B["probe_target_v0"], "v0_context": B["probe_context_v0"], "runs": {}, "readings": {}}
+st = {}
+for a in ARMS:
+    for s in (0, 1, 2):
+        d = f"{O}/{a}_s{s}"
         if os.path.exists(d + "/report.json"):
-            g = json.load(open(d + "/report.json")); t = g["gate"]["trained"]
-            out["runs"][f"{r}_s{s}"] = {"d_linear": t["linear"] - b["linear"], "d_knn_centred": t["knn_centred"] - b["knn_centred"], "eff_rank": t["eff_rank"],
-                                        "clean_nmse": g["suite"]["clean"]["nmse"], "clean_nmse_v0_targets": g["suite_v0_targets"]["clean"]["nmse"]}
-        else:
-            out["runs"][f"{r}_s{s}"] = {"d_linear": -math.inf, "d_knn_centred": -math.inf, "status": "diverged" if os.path.exists(d + "/diverged.json") else "missing"}
-for key in ("d_linear", "d_knn_centred"):
-    v = {r: [out["runs"][f"{r}_s{s}"][key] for s in (0, 1)] for r in ("pc", "bp")}
-    fin = [abs(x[0] - x[1]) for x in v.values() if all(math.isfinite(y) for y in x)]
-    tol = max([0.01] + fin); m = {r: sum(x) / 2 for r, x in v.items()}
-    verdict = ("PC's credit trains the encoder as well as BP's" if m["pc"] >= m["bp"] - tol else
-               "PC trains the encoder, less than BP" if m["pc"] >= 0 else "PC's credit degrades the encoder")
-    out["reading"][key] = {"mean": m, "tol": tol, "verdict": verdict, "decides": key == "d_linear"}
-json.dump(out, open(f"{J}/tier4_summary.json", "w"), indent=1, default=str); print("TIER4 READING", json.dumps(out["reading"], default=str))
-missing = [k for k, v in out["runs"].items() if v.get("status") == "missing"]; sys.exit(1 if missing else 0)
+            r = json.load(open(d + "/report.json")); st[(a, s)] = "done"
+            out["runs"][f"{a}_s{s}"] = {"status": "done", "steps": r["steps"], **{f"{w}_{m}": r[f"probe_{w}"][m] - B[f"probe_{w}_v0"][m] for w in ("target", "context") for m in ("linear", "knn_centred")},
+                                        "eff_rank_target": r["probe_target"]["eff_rank"], "cka_tenc_v0": r["cka_tenc_v0_end"], "disp_enc_end": r["log"][-1]["disp_enc"],
+                                        "enc_cos_bp_median": float(np.median([x["enc_cos_bp"] for x in r["log"]])), "clean_nmse_secondary": r["suite_secondary"]["clean"]["nmse"]}
+        elif os.path.exists(d + "/diverged.json"):
+            st[(a, s)] = "diverged"; out["runs"][f"{a}_s{s}"] = {"status": "diverged", **json.load(open(d + "/diverged.json"))}
+seeds = [s for s in (0, 1, 2) if all(st.get((a, s)) in ("done", "diverged") for a in ARMS)]
+out["seeds_used"] = seeds
+def reading(key):
+    if len(seeds) < 2: return {"verdict": "INCOMPLETE"}
+    if any(st[("pc", s)] == "diverged" for s in seeds): return {"verdict": "PC's credit destabilises the encoder (diverged or collapsed)"}
+    if any(st[(a, s)] != "done" for a in ARMS for s in seeds): return {"verdict": "NO READING (a BP arm diverged)", "status": {f"{a}_s{s}": st[(a, s)] for a in ARMS for s in seeds}}
+    d = {a: [out["runs"][f"{a}_s{s}"][key] for s in seeds] for a in ARMS}; mean = {a: float(np.mean(v)) for a, v in d.items()}
+    tol = max([0.01] + [max(v) - min(v) for v in d.values()])
+    res = {"d": d, "mean": mean, "tol": tol}
+    if abs(mean["bp"] - mean["ctrl"]) <= tol:
+        return {**res, "verdict": "uninformative: BP's own credit does not move the probe beyond the frozen-encoder control"}
+    def cmp(x, y, nx, ny):
+        D = [a - b for a, b in zip(d[x], d[y])]; m = float(np.mean(D))
+        if m > tol and all(v > 0 for v in D): return f"{nx} improves the encoder more than {ny}"
+        if abs(m) <= tol: return f"no difference larger than tol between {nx} and {ny} was detected"
+        if m < -tol and all(v < 0 for v in D):
+            e = mean[x] - mean["ctrl"]
+            return f"{nx} trains the encoder less than {ny}, " + ("but improves it relative to the control" if e > tol else "and degrades it relative to the control" if e < -tol else "leaving it at the control's level")
+        return "mixed across seeds"
+    return {**res, "verdict": cmp("pc", "bp", "PC's credit", "BP's"), "rule_vs_start (pc vs bpfpc)": cmp("pc", "bpfpc", "PC's credit", "BP's credit from the PC predictor")}
+for key in ("target_linear", "target_knn_centred", "context_linear", "context_knn_centred"):
+    out["readings"][key] = {**reading(key), "decides": key == "target_linear"}
+json.dump(out, open(f"{J}/tier4_summary.json", "w"), indent=1)
+print("TIER4 READING", json.dumps({k: v["verdict"] for k, v in out["readings"].items()}))
+sys.exit(0 if len(seeds) >= 2 else 1)
 PYX
 [ $? -eq 0 ] || FAIL=1
 log "TIER4 DONE fail=$FAIL"; exit $FAIL
