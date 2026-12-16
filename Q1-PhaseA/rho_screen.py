@@ -21,6 +21,8 @@ import data as D, vit_ijepa as V, vit_epc as P, train_pred_vit as A
 #   relaxation at the matched T = 20 budget" (latency), not as a test of the parameterisation's conditioning (section 4).
 EPS_ADAM = 1e-8
 RHOS = (1e2, 3e2, 1e3, 1e4, 1e5)
+QUICK = os.environ.get("SCREEN_QUICK") == "1"     # CPU logic test only: 1 batch, T in (20, 40); never used for the real screen
+TS = (20, 40) if QUICK else (20, 80, 320)
 
 
 def main(root, out, depth=10):
@@ -40,12 +42,12 @@ def main(root, out, depth=10):
     e4 = sorted(glob.glob(f"{SA}/epc_alm_k4_d{depth}_lr*_e25_full_s0_T20g12"))
     if e4: ck["e4_final_s0"] = load(e4[0])
     rng = np.random.default_rng([0, 99]); batches = []
-    for b in range(4):
+    for b in range(1 if QUICK else 4):
         Xb = jnp.asarray(V.standardise(Xtr[32 * b:32 * (b + 1)])); m = tuple(jnp.asarray(x) for x in V.sample_masks(rng, 32, vc))
         ctx, Y = A.encode(enc, tenc, Xb, Xb, m[0], m[1], m[2], vc); batches.append((ctx, m, Y))
     rules = {"E1": ("epc", 1.0, 1.0, 20, 0.0), "E2": ("epc", 1.0, 0.0, 20, 0.0), "E7": ("epc", 1.0, 1.0, 20, 4.0)}
     rules.update({f"rho{int(r)}": ("epc", r, 1.0, 20, 0.0) for r in RHOS})
-    for T in (20, 80, 320):
+    for T in TS:
         rules[f"S1_T{T}"] = ("spc", 1.0, 0.0, T, 0.0); rules[f"S2_T{T}"] = ("spc", 1.0, 1.0, T, 4.0)
     res = {}
     for cn, (a, p) in ck.items():
@@ -69,11 +71,11 @@ def main(root, out, depth=10):
         rn = f"rho{int(r)}"
         if q("init_s0", rn) >= 0.99 and q("bp_final_s0", rn) >= 0.99 and np.mean([q(c, rn) for c in pcf]) < 0.95 and all(q(c, rn) < 0.95 for c in e4):
             choice = r; break
-    s2rise = float(np.mean([q(c, "S2_T320") - q(c, "S2_T20") for c in pcf]))
+    s2rise = float(np.mean([q(c, f"S2_T{TS[-1]}") - q(c, "S2_T20") for c in pcf]))
     dec = {"E3_rho": choice or 1e3, "E3_flag": None if choice else "no discriminating rho", "E2_train": q("init_s0", "E2") >= 0.3,
            "S2_rise_T20_to_T320": s2rise, "S2_reading": "latency at the matched T=20 budget" if s2rise > 0.1 else "conditioning test",
            "adam_eps_flags": {c: [rn for rn in ("E1", "E2") if res[c][rn]["near_eps"]] for c in res}}
-    json.dump({"screen": res, "decisions": dec}, open(out, "w"), indent=1); print("DECISIONS", json.dumps(dec), flush=True)
+    json.dump({"screen": res, "decisions": dec, "quick_test_mode": QUICK}, open(out, "w"), indent=1); print("DECISIONS", json.dumps(dec), flush=True)
 
 
 if __name__ == "__main__":
