@@ -18,10 +18,30 @@ BLOCK = {"epc_alm_blk4", "epc_alm_blk2", "epc_alm_blk1"}
 # (rho fixed at 1, never gain-relative), no multipliers, same T and lr selection.  Gain and credit are still logged.
 ARMS["spc_u1"] = (1.0, 0.0)
 SPC = {"spc_u1"}
-# bp_gn99 (tier 1, 2026-12-16): BP whose gradient gets isotropic Gaussian noise before the optimiser, scaled so that the noisy
-# gradient has cosine GNOISE[arm] with the true one (PC's update has cosine ~0.99 with BP's); control for "a different solution".
+# Tier-1 controls (2026-12-16) for "PC reaches a different solution".  The fixed positional table is never perturbed.
+#   bp_gn99: BP + isotropic iid Gaussian noise, scaled so the noisy gradient has cosine 0.99 with the true one.
+#   bp_ou:   BP + a persistent perturbation shaped like PC's measured deviation: per parameter group G (PC node j, embed, head)
+#            an Ornstein-Uhlenbeck direction z_G (correlation a per step) scaled to s_G |g_G|, with s_G and a read from
+#            --pert-file (written by tier1_analysis.py pcdev from PC's measured deviation at its final weights).
 GNOISE = {"bp_gn99": 0.99}
-ARMS["bp_gn99"] = (None, 0.0)
+OU = {"bp_ou"}
+ARMS["bp_gn99"] = (None, 0.0); ARMS["bp_ou"] = (None, 0.0)
+
+
+def leaf_groups(pred):                           # group of every inexact leaf, in tree_flatten order; None = never trained
+    paths = jax.tree_util.tree_flatten_with_path(eqx.filter(pred, eqx.is_inexact_array))[0]; out = []
+    for path, _ in paths:
+        names = [getattr(k, "name", None) for k in path]; idx = [getattr(k, "idx", None) for k in path]
+        if "pos" in names:
+            out.append(None)
+        elif "blocks" in names:
+            b = idx[names.index("blocks") + 1]; sub = names[names.index("blocks") + 2]
+            out.append(f"n{b}" if hasattr(pred, "embed_m") else f"n{2 * b + (0 if sub in ('ln1', 'qkv', 'proj') else 1)}")
+        elif names[0] in ("inp", "mask_tok"):
+            out.append("embed")
+        else:
+            assert names[0] in ("norm", "out"), names; out.append("head")
+    return out
 method_of = lambda arm: "bp" if ARMS[arm][0] is None else ("spc" if arm in SPC else "epc")
 LOG_EVERY, EVAL_SEED = 200, 12345
 gain_due = lambda it: it % 10 == 0 if it < 500 else it % 50 == 0
@@ -49,6 +69,9 @@ class ACfg:
     arch: str = "vit"            # vit: transformer predictor (depth = blocks); resnet: conv ResNet (depth = residual blocks)
     epoch_ckpts: int = 0         # 1: also keep the predictor at the end of every epoch in <out>/epochs/epNN.eqx (tier 1)
     log_gain: int = 0            # 1: log the output gain at every log step for BP arms too (tier 1; BP never uses it)
+    early_every: int = 0         # >0: also keep the predictor every this many steps up to step 400 (<out>/epochs/stepNNNN.eqx)
+    sched_steps: int = 0         # >0: the whole schedule (warmup = total // 5, cosine to the end) is this many steps (tier 1 ladder)
+    pert_file: str = ""          # bp_ou: json with per-group scales and the OU correlation
 
 
 def load_encoders(v0_dir=V0_DIR):
@@ -95,22 +118,42 @@ def make_step(a, opt):
     meth = method_of(a.arm)
     rr = float(k) if a.arm in BLOCK else 0.0
 
-    cn = GNOISE.get(a.arm, 0.0)
+    cn, ou = GNOISE.get(a.arm, 0.0), a.arm in OU
+    if ou:
+        prof = json.load(open(a.pert_file)); ou_a = float(prof["a"]); ou_s = {k_: float(v) for k_, v in prof["scale"].items()}
+    dot = lambda u, v: sum(jnp.sum(x * y) for x, y in zip(u, v))
+    cos = lambda u, v: dot(u, v) / (jnp.sqrt(dot(u, u) * dot(v, v)) + 1e-30)
 
     @eqx.filter_jit
-    def step(pred, ost, ctx, cidx, cvalid, tidx, tvalid, Y, rho, key):
+    def step(pred, ost, ctx, cidx, cvalid, tidx, tvalid, Y, rho, key=None, z=None):
         out = P.grads(pred, ctx, cidx, cvalid, tidx, tvalid, Y, meth, rho=rho, alpha=alpha, T=a.T, chunk=a.chunk, gn_iters=a.gn_iters,
                       rho_rel=rr, return_rho=rr > 0, hv_iters=a.hv_iters)
         g, en = out[0], (out[2], out[3]) if rr > 0 else out[2]
-        if cn > 0:                               # g + s xi, |s xi| = |g| tan(arccos cn); returns the realised cosine
-            gl, tdef = jax.tree_util.tree_flatten(eqx.filter(g, eqx.is_inexact_array))
-            xi = [jax.random.normal(k_, x.shape, x.dtype) for k_, x in zip(jax.random.split(key, len(gl)), gl)]
-            gnorm = jnp.sqrt(sum(jnp.sum(x ** 2) for x in gl)); xnorm = jnp.sqrt(sum(jnp.sum(z ** 2) for z in xi))
-            s_ = gnorm * jnp.sqrt(1.0 / cn ** 2 - 1.0) / jnp.maximum(xnorm, 1e-30)
-            gn_ = [x + s_ * z for x, z in zip(gl, xi)]
-            en = sum(jnp.sum(x * y) for x, y in zip(gl, gn_)) / (gnorm * jnp.sqrt(sum(jnp.sum(y ** 2) for y in gn_)) + 1e-30)
+        if cn > 0 or ou:
+            grp = leaf_groups(pred); gl, tdef = jax.tree_util.tree_flatten(eqx.filter(g, eqx.is_inexact_array))
+            gl = [x if gp is not None else jnp.zeros_like(x) for x, gp in zip(gl, grp)]   # the positional table stays fixed
+            eps = [jax.random.normal(k_, x.shape, x.dtype) if gp is not None else jnp.zeros_like(x)
+                   for k_, x, gp in zip(jax.random.split(key, len(gl)), gl, grp)]
+            if cn > 0:                           # iid: |s xi| = |g| tan(arccos cn)
+                s_ = jnp.sqrt(dot(gl, gl)) * jnp.sqrt(1.0 / cn ** 2 - 1.0) / jnp.maximum(jnp.sqrt(dot(eps, eps)), 1e-30)
+                pert = [s_ * e for e in eps]
+            else:                                # persistent: z <- a z + sqrt(1-a^2) eps; per group |p_G| = s_G |g_G|
+                z = [ou_a * zz + math.sqrt(1.0 - ou_a ** 2) * e for zz, e in zip(z, eps)]; pert = [jnp.zeros_like(x) for x in gl]
+                for G in sorted({gp for gp in grp if gp is not None}):
+                    ii = [i for i, gp in enumerate(grp) if gp == G]
+                    ng = jnp.sqrt(sum(jnp.sum(gl[i] ** 2) for i in ii)); nz = jnp.sqrt(sum(jnp.sum(z[i] ** 2) for i in ii))
+                    for i in ii:
+                        pert[i] = ou_s.get(G, 0.0) * ng * z[i] / jnp.maximum(nz, 1e-30)
+            gn_ = [x + p_ for x, p_ in zip(gl, pert)]
+            params = eqx.filter(pred, eqx.is_inexact_array)
+            uc = jax.tree_util.tree_leaves(opt.update(g, ost, params)[0])
             g = eqx.combine(jax.tree_util.tree_unflatten(tdef, gn_), eqx.filter(g, eqx.is_inexact_array, inverse=True))
+            un = jax.tree_util.tree_leaves(opt.update(g, ost, params)[0])
+            tr = [i for i, gp in enumerate(grp) if gp is not None]
+            en = jnp.stack([cos(gl, gn_), cos([uc[i] for i in tr], [un[i] for i in tr])])   # raw cosine; cosine of the Adam updates
         upd, ost = opt.update(g, ost, eqx.filter(pred, eqx.is_inexact_array))
+        if ou:
+            return eqx.apply_updates(pred, upd), ost, en, z
         return eqx.apply_updates(pred, upd), ost, en
     return step
 
@@ -129,7 +172,7 @@ def credit(pred, ctx, cidx, cvalid, tidx, tvalid, Y, rho, alpha, T, chunk, gn_it
 
 
 def optimiser(a, spe):
-    total = a.epochs * spe
+    total = a.sched_steps if getattr(a, "sched_steps", 0) > 0 else a.epochs * spe
     warm = max(1, min(a.warmup_epochs * spe, total // 5))      # never the whole run (optax needs decay > warmup)
     sch = optax.warmup_cosine_decay_schedule(0.0, a.lr, warm, max(total, warm + 1), a.lr * 1e-3)
     return optax.chain(optax.clip_by_global_norm(a.clip), optax.adamw(sch, weight_decay=a.wd, mask=V.wd_mask)), total
@@ -209,6 +252,13 @@ def evaluate(pred, enc, tenc, vc, Xev, yev, Xknn, yknn, bs=200):
 
 
 # ------------------------------------------------------------------ training
+def save_epoch(out_dir, tag, pred, overwrite=True):  # atomic: a crash never leaves a truncated file behind
+    d = os.path.join(out_dir, "epochs"); os.makedirs(d, exist_ok=True); f = os.path.join(d, tag + ".eqx")
+    if os.path.exists(f) and not overwrite:
+        return
+    eqx.tree_serialise_leaves(f + ".tmp", pred); os.replace(f + ".tmp", f)
+
+
 def run(a, out_dir):
     os.makedirs(out_dir, exist_ok=True)
     vc, enc, tenc, meta = load_encoders()
@@ -223,17 +273,22 @@ def run(a, out_dir):
     pred = make_predictor(vc, a); ost = opt.init(eqx.filter(pred, eqx.is_inexact_array))
     k, alpha = ARMS[a.arm]
     state, step0, log, rho, gs = (pred, ost), 0, [], 1.0, (0.0, 0.0, 0.0)
+    if a.arm in OU:                              # the OU buffer is part of the checkpointed state (exact resume)
+        state = (pred, ost, [jnp.zeros_like(x) for x in jax.tree_util.tree_leaves(eqx.filter(pred, eqx.is_inexact_array))])
     ck, logf = os.path.join(out_dir, "ckpt.eqx"), os.path.join(out_dir, "train_log.json")
     ckp = ck.replace(".eqx", "_prev.eqx")
     src = ck if os.path.exists(ck) else (ckp if os.path.exists(ckp) else None)
     if src:                                      # rho and the last gain are restored, so a resumed run is exact
         prev = json.load(open(logf)) if os.path.exists(logf) else {"cfg": dc.asdict(a), "log": []}
-        same = lambda d: {"arch": "vit", "epoch_ckpts": 0, "log_gain": 0, **{x: y for x, y in d.items() if x not in ("max_steps", "deadline_min")}}   # older checkpoints: defaults
+        same = lambda d: {"arch": "vit", "epoch_ckpts": 0, "log_gain": 0, "early_every": 0, "sched_steps": 0, "pert_file": "",
+                          **{x: y for x, y in d.items() if x not in ("max_steps", "deadline_min")}}   # older checkpoints: defaults
         assert same(prev["cfg"]) == same(dc.asdict(a)), "config changed since the checkpoint"
         (state, r_, g_), st = eqx.tree_deserialise_leaves(src, ((state, jnp.float32(0), jnp.zeros(3)), jnp.int32(0)))
         step0, rho, gs = int(st), float(r_), tuple(float(x) for x in g_)
         log = [r for r in prev["log"] if r["step"] <= step0]
         print("RESUME at step", step0, "from", os.path.basename(src), flush=True)
+        if a.epoch_ckpts and step0 % spe == 0 and step0 > 0:   # a crash between the two checkpoint writes: restore exactly
+            save_epoch(out_dir, f"ep{step0 // spe:02d}", state[0], overwrite=False)
     stepf = make_step(a, opt)
     stop = a.max_steps if a.max_steps > 0 else total
     commit = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
@@ -251,15 +306,20 @@ def run(a, out_dir):
         rng = np.random.default_rng([a.seed, 1, it])
         imgs = jnp.asarray(V.standardise(V.augment(rng, Xtr[perm[(it % spe) * a.batch:(it % spe + 1) * a.batch]])))
         cidx, cvalid, tidx, tvalid = (jnp.asarray(x) for x in V.sample_masks(rng, a.batch, vc))
-        pred, ost = state
+        pred, ost = state[0], state[1]
         ctx, Y = encode(enc, tenc, imgs, imgs, cidx, cvalid, tidx, vc)
         if k is not None and gain_due(it):
             gs = tuple(float(x) for x in gain_stats(pred, ctx, cidx, cvalid, tidx, tvalid))
             if not np.all(np.isfinite(gs)) and a.arm not in SPC:   # spc never uses the gain (review ORCH F5)
                 return diverged(it, "non-finite gain")
             rho = 1.0 if a.arm in SPC else max(1.0, gs[1] / k)
-        pred, ost, en = stepf(pred, ost, ctx, cidx, cvalid, tidx, tvalid, Y, jnp.float32(rho), jax.random.fold_in(jax.random.PRNGKey(777 + a.seed), it))
-        state = (pred, ost)
+        key = jax.random.fold_in(jax.random.PRNGKey(777 + a.seed), it)
+        if a.arm in OU:
+            pred, ost, en, zz = stepf(pred, ost, ctx, cidx, cvalid, tidx, tvalid, Y, jnp.float32(rho), key, state[2]); state = (pred, ost, zz)
+        else:
+            pred, ost, en = stepf(pred, ost, ctx, cidx, cvalid, tidx, tvalid, Y, jnp.float32(rho), key); state = (pred, ost)
+        if a.early_every and (it + 1) % a.early_every == 0 and it + 1 <= 400:
+            save_epoch(out_dir, f"step{it + 1:04d}", pred)
         if (it + 1) % LOG_EVERY == 0 or it == step0 or it + 1 == stop:
             loss = float(V.masked_mse(predict(pred, ctx, cidx, cvalid, tidx, tvalid), Y, tvalid))
             row = {"step": it + 1, "loss": loss, "rho": rho, "sec": round(time.time() - t0),
@@ -267,8 +327,8 @@ def run(a, out_dir):
             if k is None and a.log_gain:          # BP never uses the gain; logged for the gain-growth comparison (tier 1)
                 gb_ = tuple(float(x) for x in gain_stats(pred, ctx, cidx, cvalid, tidx, tvalid))
                 row.update({"gain_min": gb_[0], "gain_med": gb_[1], "gain_max": gb_[2]})
-            if a.arm in GNOISE:
-                row["noise_cos"] = float(en)
+            if a.arm in GNOISE or a.arm in OU:
+                row["noise_cos"], row["adam_cos"] = float(en[0]), float(en[1])
             if k is not None:
                 row.update({"gain_min": gs[0], "gain_med": gs[1], "gain_max": gs[2]})
                 if a.arm in BLOCK:                   # "rho" above is only the median-rule reference; these are the rho the step used
@@ -297,8 +357,7 @@ def run(a, out_dir):
             except AssertionError as e:
                 return diverged(it + 1, str(e))
             if a.epoch_ckpts and (it + 1) % spe == 0:
-                os.makedirs(os.path.join(out_dir, "epochs"), exist_ok=True)
-                eqx.tree_serialise_leaves(os.path.join(out_dir, "epochs", f"ep{(it + 1) // spe:02d}.eqx"), state[0])
+                save_epoch(out_dir, f"ep{(it + 1) // spe:02d}", state[0])
             now = time.time(); ep = (now - ep_t) if ep_t else 0.0; ep_t = now
             if a.deadline_min > 0 and it + 1 < stop and (now - t0 + 1.5 * ep) / 60 > a.deadline_min:
                 print("DEADLINE checkpointed at step", it + 1, flush=True); sys.exit(75)
