@@ -31,6 +31,21 @@
 #     otherwise                                -> "mixed across seeds"
 #   A diverged or collapsed pcenc seed (collapse: context-encoder effective rank < max(2, 0.2 x its start) after step 1000) -> "PC's credit destabilises the encoder during repair".
 #   Secondary (same rule, not deciding): pc vs bpfpc (both rules PC), pc vs pcenc (the predictor's own rule), centred kNN.
+#   (The probe rules above were superseded before any comparison result: see AMENDMENT 1.)
+#
+# AMENDMENT 1 (2026-12-17 ~15:50 UTC, user decision, before any training run; the smokes had shown only the damaged start):
+#   On the smoke slices re-initialising the last 2 blocks left the class probes unchanged (linear 0.704 vs V0 0.672; centred
+#   kNN 0.589 vs 0.595) while the context features moved far from V0's (feature MSE 2.56 x their variance): the residual
+#   stream carries block 4's class information through the random blocks, so the probe cannot see the damage.  The training
+#   objective (frozen V0 targets, a predictor trained on V0's context features) is minimised by restoring V0's context
+#   features, so repair is now measured there:
+#   r_feat_X,s = feature MSE to V0's context features at the start - at the end (1000 test images, normalised by V0's
+#   feature variance; logged as feat_mse_ctx_v0_start / _end).   DECIDING: pcenc vs bpfpc with the verdict table above
+#   applied to r_feat, tol = max(0.05 x |mean r_feat of the reference arm|, largest within-arm seed spread).
+#   DAMAGE CHECK: feature MSE at the damaged start >= 0.5 (smoke).  EARLY STOP: BP repairs < 10% of the feature damage
+#   on seed 0 ((start - end) / start < 0.10 for bpfpc_s0).  Second measure (not deciding): held-out prediction error
+#   against the V0 targets (clean nmse of the suite), same table on -nmse with tol floor 0.002.  The class probes (linear,
+#   centred kNN) are reported as checks that class information is kept, not as repair.
 #   Reported: the raw paired differences per seed; fraction of the damage repaired (end - start) / (V0 - start); feature
 #   MSE to V0's context features; encoder and predictor displacement; PC-vs-BP credit alignment at the damaged start and
 #   through training; the suite with the intact V0 context encoder.
@@ -78,9 +93,9 @@ for a in $ARMS; do                                # smoke: 6 steps, then resume 
   SP=$($PY -c "import json,sys; L={r['step']: r['sec'] for r in json.load(open(sys.argv[1]))['log']}; s=(L[10]-L[7])/3; print(f'{s:.2f} s/step, {s*1950/3600:.1f} h per run')" $O/smoke_$a/train_log.json 2>/dev/null)
   touch $O/smoke_$a/.ok; log "smoke $a ok: speed ${SP:-?}; $(grep RESULT "$J/smoke_$a.log" | tail -1)"
 done
-DMG=$($PY -c "import json,sys; r=json.load(open(sys.argv[1])); print(r['probe_context_v0']['linear'] - r['probe_context_start']['linear'])" $O/smoke_bpfpc/start_probe.json 2>/dev/null)
-log "damage check (smoke slices): V0 - damaged context probe = ${DMG:-?}"
-$PY -c "import sys; sys.exit(0 if float(sys.argv[1]) >= 0.03 else 1)" "${DMG:-0}" || { log "DAMAGE TOO SMALL (< 0.03): stop; damage 3-4 blocks instead"; exit 8; }
+DMG=$($PY -c "import json,sys; r=json.load(open(sys.argv[1])); print(r['feat_mse_ctx_v0_start'])" $O/smoke_bpfpc/start_probe.json 2>/dev/null)
+log "damage check (amendment 1): feature MSE to V0's context features at the damaged start = ${DMG:-?} (need >= 0.5)"
+$PY -c "import sys; sys.exit(0 if float(sys.argv[1]) >= 0.5 else 1)" "${DMG:-0}" || { log "DAMAGE TOO SMALL (feature MSE < 0.5): stop"; exit 8; }
 summarise() {
 $PY - $O "$J" >> "$L" 2>&1 <<'PYX'
 import json, os, sys
@@ -92,6 +107,9 @@ for a in ARMS:
         if os.path.exists(d + "/report.json"):
             r = json.load(open(d + "/report.json")); st[(a, s)] = "done"; c0, c1, cv = r["probe_context_start"], r["probe_context"], r["probe_context_v0"]
             runs[f"{a}_s{s}"] = {"status": "done", "steps": r["steps"], "r_linear": c1["linear"] - c0["linear"], "r_knn_centred": c1["knn_centred"] - c0["knn_centred"],
+                                 "r_feat": r["feat_mse_ctx_v0_start"] - r["feat_mse_ctx_v0_end"],
+                                 "frac_feat_repaired": (r["feat_mse_ctx_v0_start"] - r["feat_mse_ctx_v0_end"]) / max(r["feat_mse_ctx_v0_start"], 1e-9),
+                                 "neg_pred_nmse": -r["suite_secondary"]["clean"]["nmse"], "pred_nmse_intact_ctx": r["suite_intact_ctx_secondary"]["clean"]["nmse"],
                                  "frac_repaired_linear": (c1["linear"] - c0["linear"]) / max(cv["linear"] - c0["linear"], 1e-9),
                                  "start_linear": c0["linear"], "end_linear": c1["linear"], "v0_linear": cv["linear"],
                                  "feat_mse_ctx_v0": [r["feat_mse_ctx_v0_start"], r["feat_mse_ctx_v0_end"]], "cka_ctx_v0_end": r["cka_ctx_v0_end"],
@@ -108,25 +126,27 @@ def reading(key, X, Y, decides):
     if any(st[(X, s)] == "diverged" for s in seeds): return {**base, "verdict": f"{X} diverged: PC's credit destabilises the encoder during repair"}
     if any(st[(Y, s)] != "done" for s in seeds): return {**base, "verdict": f"NO READING ({Y} diverged)"}
     d = {a: [runs[f"{a}_s{s}"][key] for s in seeds] for a in (X, Y)}; m = {a: float(np.mean(v)) for a, v in d.items()}
-    tol = max([0.01] + [max(v) - min(v) for v in d.values()]); D = [x - y for x, y in zip(d[X], d[Y])]; md = float(np.mean(D))
+    fl = {"r_feat": 0.05 * abs(m[Y]), "neg_pred_nmse": 0.002}.get(key, 0.01)
+    tol = max([fl] + [max(v) - min(v) for v in d.values()]); D = [x - y for x, y in zip(d[X], d[Y])]; md = float(np.mean(D))
     res = {**base, "r": d, "mean": m, "tol": tol, "delta_per_seed": D, "mean_delta": md}
-    if Y == "bpfpc" and m["bpfpc"] <= tol: return {**res, "verdict": "uninformative: BP's own repair is within tol"}
+    if Y == "bpfpc" and key != "neg_pred_nmse" and m["bpfpc"] <= tol: return {**res, "verdict": "uninformative: BP's own repair is within tol"}
     if md > tol and all(v > 0 for v in D): v = f"{X} repairs the encoder more than {Y}"
     elif abs(md) <= tol: v = f"no difference larger than tol between {X} and {Y} was detected"
-    elif md < -tol and all(v_ < 0 for v_ in D): v = f"{X} repairs the encoder less than {Y} ({m[X] / m[Y]:.0%} of its repair)"
+    elif md < -tol and all(v_ < 0 for v_ in D): v = f"{X} repairs the encoder less than {Y}" + (f" ({m[X] / m[Y]:.0%} of its repair)" if key != "neg_pred_nmse" else "")
     else: v = "mixed across seeds"
+    if key == "neg_pred_nmse": v = v.replace("repairs the encoder more than", "has lower prediction error than").replace("repairs the encoder less than", "has higher prediction error than")
     return {**res, "verdict": v}
 R = {}
-for k in ("r_linear", "r_knn_centred"):
+for k in ("r_feat", "neg_pred_nmse", "r_linear", "r_knn_centred"):      # amendment 1: r_feat decides
     for X, Y in (("pcenc", "bpfpc"), ("pc", "bpfpc"), ("pc", "pcenc")):
-        R[f"{k}:{X}-{Y}"] = reading(k, X, Y, k == "r_linear" and (X, Y) == ("pcenc", "bpfpc"))
+        R[f"{k}:{X}-{Y}"] = reading(k, X, Y, k == "r_feat" and (X, Y) == ("pcenc", "bpfpc"))
 out = {"runs": runs, "early_stop": early, "readings": R}
 json.dump(out, open(f"{J}/tier4r_summary.json", "w"), indent=1)
-print("TIER4R READING", json.dumps({k: v["verdict"] for k, v in R.items() if k.startswith("r_linear")}))
-sys.exit(0 if len(R["r_linear:pcenc-bpfpc"]["seeds"]) >= 2 or early else 1)
+print("TIER4R READING", json.dumps({k: v["verdict"] for k, v in R.items() if k.startswith("r_feat")}))
+sys.exit(0 if len(R["r_feat:pcenc-bpfpc"]["seeds"]) >= 2 or early else 1)
 PYX
 }
-rlin() { $PY -c "import json,sys; r=json.load(open('$O/'+sys.argv[1]+'/report.json')); print(r['probe_context']['linear'] - r['probe_context_start']['linear'])" "$1" 2>/dev/null; }
+rfrac() { $PY -c "import json,sys; r=json.load(open('$O/'+sys.argv[1]+'/report.json')); print((r['feat_mse_ctx_v0_start'] - r['feat_mse_ctx_v0_end']) / r['feat_mse_ctx_v0_start'])" "$1" 2>/dev/null; }
 DEC=" bpfpc pcenc "                              # phase 1: the deciding arms for every seed; phase 2: the rest
 for ph in 1 2; do for s in $SEEDS; do
   if [ $s = 2 ] && ! { [ -f runs_vit/stageA/bp_d10_lr3e-3_e25_full_s2/predictor.eqx ] && [ -f runs_vit/stageA/epc_alm_blk4_d10_lr3e-3_e25_full_s2_T20g12/predictor.eqx ]; }; then
@@ -135,10 +155,10 @@ for ph in 1 2; do for s in $SEEDS; do
     case "$DEC" in *" $a "*) [ $ph = 1 ] || continue;; *) [ $ph = 2 ] || continue;; esac
     d=$O/${a}_s$s
     if [ $a != bpfpc ] && [ $a != bp ] && [ $s = 0 ]; then   # pre-registered early stop, before any PC-credit run
-      R=$(rlin bpfpc_s0); log "early-stop check: r_bpfpc_s0 = ${R:-?}"
+      R=$(rfrac bpfpc_s0); log "early-stop check (amendment 1): fraction of feature damage repaired by bpfpc_s0 = ${R:-?}"
       [ -z "$R" ] && { log "early-stop check could not be made: stopping"; FAIL=1; break 3; }
-      if $PY -c "import sys; sys.exit(0 if float(sys.argv[1]) < 0.01 else 1)" "$R"; then
-        log "EARLY STOP: BP's credit does not repair 1 point; no PC run (uninformative)"; touch $O/EARLY_STOP; break 3; fi
+      if $PY -c "import sys; sys.exit(0 if float(sys.argv[1]) < 0.10 else 1)" "$R"; then
+        log "EARLY STOP: BP's credit repairs < 10% of the feature damage; no PC run (uninformative)"; touch $O/EARLY_STOP; break 3; fi
     fi
     for try in 1 2; do
       [ -f $d/report.json ] && break; [ -f $d/diverged.json ] && { log "skip $a s$s: diverged"; break; }
