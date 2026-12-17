@@ -50,8 +50,13 @@ class JCfg:
 
 LOG_EVERY = 200
 SRC = {"bp": "bp_d{d}_lr3e-3_e25_full_s{s}", "pc": "epc_alm_blk4_d{d}_lr3e-3_e25_full_s{s}_T20g12"}
-RULE = {"pc": "pc", "bp": "bp", "ctrl": "bp", "bpfpc": "bp"}          # credit rule of each arm
-START = {"pc": "pc", "bp": "bp", "ctrl": "bp", "bpfpc": "pc"}         # source predictor of each arm
+RULE = {"pc": "pc", "bp": "bp", "ctrl": "bp", "bpfpc": "bp", "pcenc": "bp"}     # rule for the PREDICTOR's weight gradient
+ENC_RULE = {"pc": "pc", "bp": "bp", "ctrl": "bp", "bpfpc": "bp", "pcenc": "pc"} # rule for the credit sent to the ENCODER
+START = {"pc": "pc", "bp": "bp", "ctrl": "bp", "bpfpc": "pc", "pcenc": "pc"}    # source predictor of each arm
+# pcenc (repair-test review S1): PC's input credit trains the encoder, BP trains the predictor, from the PC stage-A predictor:
+#   pcenc vs bpfpc isolates the credit sent to the encoder; pc vs pcenc isolates the predictor's own weight rule.
+PC_CKPT_EVERY = 50                               # PC-rule arms checkpoint every 50 steps (repair review ORCH S7)
+INTACT_LR = 0.1                                  # repair test: the intact encoder parameters learn at 0.1 x lr_enc (review S6)
 ARM = {"bp": "bp", "pc": "epc_alm_blk4"}
 
 
@@ -76,14 +81,24 @@ def rule_grads(c, pred, ctx, cidx, cvalid, tidx, tvalid, Y, rule):
     return out[0], out[1], (out[3] if rr > 0 else None)
 
 
-def make_step(c, vc, opt_e, opt_p):
+def lr_scale_tree(enc, K):                       # 1 for the last K (re-initialised) blocks, INTACT_LR elsewhere; all 1 if K = 0
+    sc = jax.tree_util.tree_map(lambda x: jnp.float32(1.0 if K == 0 else INTACT_LR), eqx.filter(enc, eqx.is_inexact_array))
+    if K > 0:
+        sc = eqx.tree_at(lambda e: e.blocks, sc, list(sc.blocks[:-K]) + [jax.tree_util.tree_map(lambda x: jnp.float32(1.0), b) for b in sc.blocks[-K:]])
+    return sc
+
+
+def make_step(c, vc, opt_e, opt_p, scale):
     @eqx.filter_jit
     def step(enc, pred, tenc, oe, op, imgs, cidx, cvalid, tidx, tvalid, m):
         ctx, vjp = eqx.filter_vjp(lambda e: ctx_of(e, imgs, cidx, cvalid, vc), enc)
         Y = jax.lax.stop_gradient(V.targets_of(tenc, imgs, tidx, vc))
         gp, gx, rb = rule_grads(c, pred, ctx, cidx, cvalid, tidx, tvalid, Y, RULE[c.arm])
+        if ENC_RULE[c.arm] != RULE[c.arm]:       # pcenc: the encoder gets the other rule's input credit
+            _, gx, rb = rule_grads(c, pred, ctx, cidx, cvalid, tidx, tvalid, Y, ENC_RULE[c.arm])
         (ge,) = vjp(gx)
-        ue, oe = opt_e.update(ge, oe, eqx.filter(enc, eqx.is_inexact_array)); enc = eqx.apply_updates(enc, ue)
+        ue, oe = opt_e.update(ge, oe, eqx.filter(enc, eqx.is_inexact_array))
+        ue = jax.tree_util.tree_map(lambda u, k: u * k, ue, scale); enc = eqx.apply_updates(enc, ue)
         up, op = opt_p.update(gp, op, eqx.filter(pred, eqx.is_inexact_array)); pred = eqx.apply_updates(pred, up)
         tenc = V.ema_update(tenc, enc, m)
         return enc, pred, tenc, oe, op, (jnp.median(rb) if rb is not None else jnp.float32(0.0))
@@ -143,16 +158,23 @@ def run(c, out_dir, root):
         assert same(prev["cfg"]) == same(dc.asdict(c)), "config changed since the checkpoint"
         state, stp = eqx.tree_deserialise_leaves(src_ck, (state, jnp.int32(0)))
         step0 = int(stp); log = [r for r in prev["log"] if r["step"] <= step0]; print("RESUME at step", step0, flush=True)
-    stepf = make_step(c, vc, opt_e, opt_p)
+    stepf = make_step(c, vc, opt_e, opt_p, lr_scale_tree(enc0, c.damage_blocks))
     stop = c.max_steps if c.max_steps > 0 else total
     commit = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, cwd=os.path.dirname(os.path.abspath(__file__))).stdout.strip()
     rc = np.random.default_rng([c.seed, 99]); Xcr = jnp.asarray(V.standardise(Xtr[:32])); cr = tuple(jnp.asarray(x) for x in V.sample_masks(rc, 32, vc))
-    Fv0 = V.features(tenc0, Xte[:1000], vc); Fc0 = V.features(encv0, Xte[:1000], vc); we0, wt0 = flat(enc0), flat(tenc0)
+    Fv0 = V.features(tenc0, Xte[:1000], vc); Fc0 = V.features(encv0, Xte[:1000], vc); we0, wt0, wp0 = flat(enc0), flat(tenc0), flat(pred0)
+    fmse = lambda e: float(np.mean((V.features(e, Xte[:1000], vc) - Fc0) ** 2) / np.mean((Fc0 - Fc0.mean(0)) ** 2))   # vs V0 context features
     sm = c.max_steps > 0                         # smoke: evaluation on slices only
     Xg, yg, Xt, yt = (Xtr[:5000], ytr[:5000], Xte[:1000], yte[:1000]) if sm else (Xtr, ytr, Xte, yte)
     sp = os.path.join(out_dir, "start_probe.json")
     if c.damage_blocks > 0 and not os.path.exists(sp):   # the damaged context encoder, before any training (cached for resumes)
-        V.save_json(sp, {"probe_context_start": probes(enc0, vc, Xg, yg, Xt, yt), "smoke_slices": sm})
+        al = []                                  # PC-vs-BP credit alignment at the damaged start, 4 fixed batches (review S2)
+        for b in range(4):
+            rb_ = np.random.default_rng([c.seed, 77, b]); Xb = jnp.asarray(V.standardise(Xtr[32 * (b + 1):32 * (b + 2)]))
+            al.append([float(x) for x in enc_credit(c, enc0, pred0, tenc0, Xb, *(jnp.asarray(x) for x in V.sample_masks(rb_, 32, vc)), vc)])
+        V.save_json(sp, {"probe_context_start": probes(enc0, vc, Xg, yg, Xt, yt), "probe_context_v0": probes(encv0, vc, Xg, yg, Xt, yt),
+                         "feat_mse_ctx_v0_start": fmse(enc0), "align_start": {"ctx_cos_bp": float(np.mean([a[0] for a in al])),
+                         "enc_cos_bp": float(np.mean([a[1] for a in al])), "enc_ratio_bp": float(np.mean([a[2] for a in al]))}, "smoke_slices": sm})
     t0, epoch, perm = time.time(), -1, None
 
     def diverged(it, why):
@@ -172,18 +194,19 @@ def run(c, out_dir, root):
         if (it + 1) % LOG_EVERY == 0 or it == step0 or it + 1 == stop:
             ctx = ctx_of(enc, imgs, cidx, cvalid, vc); Y = V.targets_of(tenc, imgs, tidx, vc)
             loss = float(V.masked_mse(A.predict(pred, ctx, cidx, cvalid, tidx, tvalid), Y, tvalid))
-            fs = V.features(tenc, Xte[:1000], vc); gs = A.gain_stats(pred, ctx, cidx, cvalid, tidx, tvalid)
+            fs = V.features(tenc, Xte[:1000], vc); fc = V.features(enc, Xte[:1000], vc); gs = A.gain_stats(pred, ctx, cidx, cvalid, tidx, tvalid)
             cx_, ce_, rat = enc_credit(c, enc, pred, tenc, Xcr, *cr, vc)
             row = {"step": it + 1, "loss": loss, "ema": float(m), "feat_std": float(fs[:512].std(0).mean()), "eff_rank": V.eff_rank(fs[:512]),
-                   "cka_tenc_v0": LV.linear_cka(fs, Fv0), "cka_ctx_v0": LV.linear_cka(V.features(enc, Xte[:1000], vc), Fc0), "disp_enc": float(np.linalg.norm(flat(enc) - we0) / np.linalg.norm(we0)),
-                   "disp_tenc": float(np.linalg.norm(flat(tenc) - wt0) / np.linalg.norm(wt0)), "gain_med": float(gs[1]), "gain_max": float(gs[2]),
+                   "cka_tenc_v0": LV.linear_cka(fs, Fv0), "cka_ctx_v0": LV.linear_cka(fc, Fc0), "eff_rank_ctx": V.eff_rank(fc[:512]), "disp_enc": float(np.linalg.norm(flat(enc) - we0) / np.linalg.norm(we0)),
+                   "disp_tenc": float(np.linalg.norm(flat(tenc) - wt0) / np.linalg.norm(wt0)), "disp_pred": float(np.linalg.norm(flat(pred) - wp0) / np.linalg.norm(wp0)), "gain_med": float(gs[1]), "gain_max": float(gs[2]),
                    "rho_used_med": float(rmed), "ctx_cos_bp": float(cx_), "enc_cos_bp": float(ce_), "enc_ratio_bp": float(rat),
                    "sec": round(time.time() - t0), "peak_gib": round((jax.devices()[0].memory_stats() or {}).get("peak_bytes_in_use", 0) / 2 ** 30, 2)}
             log.append(row); print(json.dumps(row), flush=True)
-            r0 = log[0]["eff_rank"]
-            if not np.isfinite(loss) or (it + 1 > 1000 and row["eff_rank"] < max(2.0, 0.2 * r0)):
+            ek = "eff_rank_ctx" if c.freeze_target else "eff_rank"   # frozen target: watch the context encoder (repair review CORR SF1)
+            r0 = log[0].get(ek, row[ek])
+            if not np.isfinite(loss) or (it + 1 > 1000 and row[ek] < max(2.0, 0.2 * r0)):
                 return diverged(it + 1, "non-finite loss or collapsed features")
-        if (it + 1) % spe == 0 or it + 1 == stop:
+        if (it + 1) % spe == 0 or it + 1 == stop or (RULE[c.arm] == "pc" or ENC_RULE[c.arm] == "pc") and (it + 1) % PC_CKPT_EVERY == 0:
             if not finite(state[:3]):            # never checkpoint a non-finite state (review ORCH 2)
                 return diverged(it + 1, "non-finite weights")
             V.save_json(logf, {"log": log, "cfg": dc.asdict(c), "commit": commit}); V.save_ckpt(ck, state, it + 1)
@@ -194,7 +217,8 @@ def run(c, out_dir, root):
     rep = {"cfg": dc.asdict(c), "commit": commit, "source_predictor": src, "steps": stop, "smoke_slices": sm,
            "probe_target": probes(tenc, vc, Xg, yg, Xt, yt), "probe_context": probes(enc, vc, Xg, yg, Xt, yt),
            "cka_tenc_v0_end": LV.linear_cka(V.features(tenc, Xte[:1000], vc), Fv0), "cka_ctx_v0_end": LV.linear_cka(V.features(enc, Xte[:1000], vc), Fc0),
-           **(json.load(open(sp)) if c.damage_blocks > 0 else {}),
+           **(json.load(open(sp)) if c.damage_blocks > 0 else {}), "feat_mse_ctx_v0_end": fmse(enc),
+           "suite_intact_ctx_secondary": A.evaluate(pred, encv0, tenc0, vc, *ev)[0],
            "suite_secondary": A.evaluate(pred, enc, tenc, vc, *ev)[0], "suite_v0_targets_secondary": A.evaluate(pred, enc, tenc0, vc, *ev)[0], "log": log}
     V.save_json(os.path.join(out_dir, "report.json"), rep)
     print("RESULT", json.dumps({"linear_t": rep["probe_target"]["linear"], "linear_c": rep["probe_context"]["linear"], "cka_v0": rep["cka_tenc_v0_end"]}), flush=True)

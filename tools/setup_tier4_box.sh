@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# Fresh rented GPU box -> tier 4 running in tmux.  bash setup_tier4_box.sh <commit_sha> [inputs.tgz] [cifar.tgz] [inputs_s2.tgz]
+# Fresh rented GPU box -> a tier-4 job running in tmux.  bash setup_tier4_box.sh <commit_sha> [inputs.tgz] [cifar.tgz] [inputs_s2.tgz]
+#   Env: JOB (default job_tier4r.sh, the repair test), SESS (tmux session, default t4r), JN (job folder name, default tier4r).
 #   Clones the public repo at <commit_sha>, builds the pinned venv (the A4000 host's versions), unpacks the V0 encoders and
-#   stage-A predictors and CIFAR-10 (verified against the A4000 host's sha256), then starts job_tier4.sh in tmux "t4".
+#   stage-A predictors and CIFAR-10 (verified against the A4000 host's sha256), then starts $JOB in tmux $SESS.
 set -euo pipefail
-SHA="$1"; IN="${2:-$HOME/t4_inputs.tgz}"; CI="${3:-$HOME/t4_cifar.tgz}"; I2="${4:-$HOME/t4_inputs_s2.tgz}"; R=$HOME/pc_predictor
+JOB=${JOB:-job_tier4r.sh}; SESS=${SESS:-t4r}; JN=${JN:-tier4r}; SHA="$1"; IN="${2:-$HOME/t4_inputs.tgz}"; CI="${3:-$HOME/t4_cifar.tgz}"; I2="${4:-$HOME/t4_inputs_s2.tgz}"; R=$HOME/pc_predictor
 [ -d $R/.git ] || git clone -q https://github.com/YashNagraj75/pc_predictor.git $R
 cd $R && git fetch -q origin && git checkout -q "$SHA" && echo "repo at $(git rev-parse --short HEAD)"
 command -v uv >/dev/null || pip3 install -q uv
@@ -26,6 +27,6 @@ EOF
 )
 ls Q1-PhaseA/runs_vit/stageA Q1-PhaseA/runs_vit/v0_d6_s0
 command -v tmux >/dev/null || { sudo apt-get -qq update && sudo apt-get -qq install -y tmux; }
-J=$HOME/jobs/tier4; mkdir -p $J
-tmux new-session -d -s t4 "bash $R/Q1-PhaseA/job_tier4.sh $R $J 2>&1 | tee -a $J/console.log; echo JOB EXIT \$? | tee -a $J/console.log; exec bash"
-sleep 5; echo "tier 4 started in tmux t4; log $J/sequence.txt"; cat $J/sequence.txt 2>/dev/null || true
+J=$HOME/jobs/$JN; mkdir -p $J
+tmux new-session -d -s $SESS "bash $R/Q1-PhaseA/$JOB $R $J 2>&1 | tee -a $J/console.log; echo JOB EXIT \$? | tee -a $J/console.log; exec bash"
+sleep 5; echo "$JOB started in tmux $SESS; log $J/sequence.txt"; cat $J/sequence.txt 2>/dev/null || true
