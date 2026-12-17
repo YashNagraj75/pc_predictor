@@ -12,8 +12,9 @@ uv pip install -q --python .venv/bin/python "jax[cuda12]==0.11.0" equinox==0.13.
 .venv/bin/python -c "import jax; d = jax.devices(); print('jax', jax.__version__, d); assert d[0].platform == 'gpu'"
 echo "38e4b614dff8dfa8c601ea3bf05cd22cf3e51a9170bf87e780873ea4c66d07af  $IN" | sha256sum -c -
 echo "79372b68a6aa6d119a344947c934abc90aaaaa7684910495e7a38783a2f3fdba  $CI" | sha256sum -c -
-echo "09ec8248c85dd7342a8240c5048cab2e5737d045349b5cccfedf13fe79aa3e42  $I2" | sha256sum -c -
-mkdir -p Q1-PhaseA/runs_vit data && tar xzf "$IN" -C Q1-PhaseA/runs_vit && tar xzf "$I2" -C Q1-PhaseA/runs_vit && tar xzf "$CI" -C data
+[ -f "$I2" ] && echo "09ec8248c85dd7342a8240c5048cab2e5737d045349b5cccfedf13fe79aa3e42  $I2" | sha256sum -c -
+mkdir -p Q1-PhaseA/runs_vit data && tar xzf "$IN" -C Q1-PhaseA/runs_vit && tar xzf "$CI" -C data
+[ -f "$I2" ] && tar xzf "$I2" -C Q1-PhaseA/runs_vit || echo "seed-2 inputs not present yet (optional; unpack later before seed 2 starts)"
 ( cd data/cifar10/cifar-10-batches-py && sha256sum -c - <<'EOF'
 54636561a3ce25bd3e19253c6b0d8538147b0ae398331ac4a2d86c6d987368cd  data_batch_1
 766b2cef9fbc745cf056b3152224f7cf77163b330ea9a15f9392beb8b89bc5a8  data_batch_2

@@ -33,7 +33,7 @@ log "start at $(git rev-parse --short HEAD) on $(hostname); $(nvidia-smi --query
 miss=0
 for f in runs_vit/v0_d6_s0/{v0_report.json,context_encoder.eqx,target_encoder.eqx} ../data/cifar10/cifar-10-batches-py/{data_batch_1,data_batch_2,data_batch_3,data_batch_4,data_batch_5,test_batch}; do
   [ -f "$f" ] || { log "missing $f"; miss=1; }; done
-for s in 0 1 2; do for src in bp_d10_lr3e-3_e25_full_s$s epc_alm_blk4_d10_lr3e-3_e25_full_s${s}_T20g12; do for f in report.json predictor.eqx; do
+for s in 0 1; do for src in bp_d10_lr3e-3_e25_full_s$s epc_alm_blk4_d10_lr3e-3_e25_full_s${s}_T20g12; do for f in report.json predictor.eqx; do   # seed 2 optional
   [ -f runs_vit/stageA/$src/$f ] || { log "missing stageA/$src/$f"; miss=1; }; done; done; done
 [ $miss -eq 0 ] || exit 7
 ARCH=vit bash job_stageA.sh "$P" "$J" gpugate 10; rc=$?; log "gpu gate rc=$rc"; [ $rc -eq 0 ] || exit 4
@@ -51,7 +51,10 @@ for a in bp pc; do                               # smoke: 6 steps, then resume t
 done
 [ -f $O/baseline/baseline.json ] || { $PY -W ignore train_joint.py --baseline --root "$P" --out $O/baseline > "$J/baseline.log" 2>&1; log "baseline rc=$?"; }
 dlin() { $PY -c "import json,sys; b=json.load(open('$O/baseline/baseline.json'))['probe_target_v0']['linear']; print(json.load(open('$O/'+sys.argv[1]+'/report.json'))['probe_target']['linear'] - b)" "$1" 2>/dev/null; }
-for s in 0 1 2; do for a in bp ctrl bpfpc pc; do
+for s in 0 1 2; do
+  if [ $s = 2 ] && ! { [ -f runs_vit/stageA/bp_d10_lr3e-3_e25_full_s2/predictor.eqx ] && [ -f runs_vit/stageA/epc_alm_blk4_d10_lr3e-3_e25_full_s2_T20g12/predictor.eqx ]; }; then
+    log "seed 2 inputs not present: seed 2 skipped (optional)"; break; fi
+  for a in bp ctrl bpfpc pc; do
   [ $a = ctrl ] && [ $s != 0 ] && continue
   d=$O/${a}_s$s
   if [ $a = pc ] && [ $s = 0 ]; then              # pre-registered early stop
