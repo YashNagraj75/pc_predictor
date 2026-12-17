@@ -36,7 +36,9 @@ for f in runs_vit/v0_d6_s0/{v0_report.json,context_encoder.eqx,target_encoder.eq
 for s in 0 1; do for src in bp_d10_lr3e-3_e25_full_s$s epc_alm_blk4_d10_lr3e-3_e25_full_s${s}_T20g12; do for f in report.json predictor.eqx; do   # seed 2 optional
   [ -f runs_vit/stageA/$src/$f ] || { log "missing stageA/$src/$f"; miss=1; }; done; done; done
 [ $miss -eq 0 ] || exit 7
-ARCH=vit bash job_stageA.sh "$P" "$J" gpugate 10; rc=$?; log "gpu gate rc=$rc"; [ $rc -eq 0 ] || exit 4
+if [ ! -f $O/gate_stageA.ok ]; then              # passed once at this commit's training code: not repeated on relaunch
+  ARCH=vit bash job_stageA.sh "$P" "$J" gpugate 10; rc=$?; log "gpu gate rc=$rc"; [ $rc -eq 0 ] || exit 4; touch $O/gate_stageA.ok
+fi
 if [ ! -f $O/gate_joint.ok ]; then                # the joint path (input credit, encoder VJP): BP = autodiff, GPU = CPU
   G=$O/gate_joint; rm -rf $G
   $PY -W ignore gate_joint.py run "$P" $G/gpu > "$J/gate_joint.log" 2>&1 && ( JAX_PLATFORMS=cpu XLA_FLAGS= $PY -W ignore gate_joint.py run "$P" $G/cpu >> "$J/gate_joint.log" 2>&1 ) \
