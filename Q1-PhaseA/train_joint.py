@@ -23,6 +23,10 @@ import data as D, vit_ijepa as V, vit_epc as P, train_pred_vit as A, latent_vit 
 # the context features and the encoder parameters (all arms).  End: probes (kNN raw/centred, linear, effective rank) of the
 # new target AND context encoders on the full 10k test (references only in the baseline); secondary: the stage-A test suite
 # with the new encoders and with V0's target encoder (targets move with the encoder: not a measure of encoder quality).
+# REPAIR TEST (2026-12-17, user choices; wiki: Method - Tier-4 repair test): --damage-blocks K re-initialises the last K of
+# the context encoder's blocks (fresh init, key 1000 + seed, identical across arms of a seed); --freeze-target 1 keeps the
+# intact V0 target encoder as the target throughout.  The primary measure is then the CONTEXT encoder's probe recovery,
+# end - start (start = the damaged encoder, probed once before training and cached in start_probe.json).
 @dc.dataclass(frozen=True)
 class JCfg:
     arm: str = "bp"              # pc | bp | ctrl | bpfpc
@@ -40,6 +44,8 @@ class JCfg:
     chunk: int = 32
     batch: int = 256
     max_steps: int = 0           # >0: stop early (smoke); schedule unchanged; the end evaluation uses slices
+    damage_blocks: int = 0       # REPAIR TEST: re-initialise the last K context-encoder blocks (key 1000 + seed, same for all arms)
+    freeze_target: int = 0       # REPAIR TEST: 1 = targets from the intact V0 target encoder throughout (no EMA update)
 
 
 LOG_EVERY = 200
@@ -114,7 +120,10 @@ def probes(e, vc, Xtr, ytr, Xte, yte):           # the V0 gate's measurements fo
 def run(c, out_dir, root):
     os.makedirs(out_dir, exist_ok=True)
     RV = os.path.join(root, "Q1-PhaseA/runs_vit")
-    vc, enc0, tenc0, meta = A.load_encoders(os.path.join(RV, "v0_d6_s0"))
+    vc, enc0, tenc0, meta = A.load_encoders(os.path.join(RV, "v0_d6_s0")); encv0 = enc0
+    if c.damage_blocks > 0:                      # repair test: the last K blocks re-initialised
+        fresh = V.Encoder(jax.random.PRNGKey(1000 + c.seed), vc); K = c.damage_blocks
+        enc0 = eqx.tree_at(lambda e: e.blocks, enc0, list(enc0.blocks[:-K]) + list(fresh.blocks[-K:]))
     st = START[c.arm]; src = os.path.join(RV, "stageA", SRC[st].format(d=c.depth, s=c.seed))
     sa = json.load(open(src + "/report.json"))["cfg"]; acfg = A.ACfg(**{k: v for k, v in sa.items() if k in A.ACfg.__dataclass_fields__})
     assert acfg.arm == ARM[st] and acfg.depth == c.depth and acfg.seed == c.seed and acfg.split == "full", (acfg, c)
@@ -138,7 +147,12 @@ def run(c, out_dir, root):
     stop = c.max_steps if c.max_steps > 0 else total
     commit = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, cwd=os.path.dirname(os.path.abspath(__file__))).stdout.strip()
     rc = np.random.default_rng([c.seed, 99]); Xcr = jnp.asarray(V.standardise(Xtr[:32])); cr = tuple(jnp.asarray(x) for x in V.sample_masks(rc, 32, vc))
-    Fv0 = V.features(tenc0, Xte[:1000], vc); we0, wt0 = flat(enc0), flat(tenc0)
+    Fv0 = V.features(tenc0, Xte[:1000], vc); Fc0 = V.features(encv0, Xte[:1000], vc); we0, wt0 = flat(enc0), flat(tenc0)
+    sm = c.max_steps > 0                         # smoke: evaluation on slices only
+    Xg, yg, Xt, yt = (Xtr[:5000], ytr[:5000], Xte[:1000], yte[:1000]) if sm else (Xtr, ytr, Xte, yte)
+    sp = os.path.join(out_dir, "start_probe.json")
+    if c.damage_blocks > 0 and not os.path.exists(sp):   # the damaged context encoder, before any training (cached for resumes)
+        V.save_json(sp, {"probe_context_start": probes(enc0, vc, Xg, yg, Xt, yt), "smoke_slices": sm})
     t0, epoch, perm = time.time(), -1, None
 
     def diverged(it, why):
@@ -151,7 +165,7 @@ def run(c, out_dir, root):
         rng = np.random.default_rng([c.seed, 1, it])
         imgs = jnp.asarray(V.standardise(V.augment(rng, Xtr[perm[(it % spe) * c.batch:(it % spe + 1) * c.batch]])))
         cidx, cvalid, tidx, tvalid = (jnp.asarray(x) for x in V.sample_masks(rng, c.batch, vc))
-        m = jnp.float32(c.ema0 + (1.0 - c.ema0) * it / total)
+        m = jnp.float32(1.0 if c.freeze_target else c.ema0 + (1.0 - c.ema0) * it / total)
         enc, pred, tenc, oe, op = state
         enc, pred, tenc, oe, op, rmed = stepf(enc, pred, tenc, oe, op, imgs, cidx, cvalid, tidx, tvalid, m)
         state = (enc, pred, tenc, oe, op)
@@ -161,7 +175,7 @@ def run(c, out_dir, root):
             fs = V.features(tenc, Xte[:1000], vc); gs = A.gain_stats(pred, ctx, cidx, cvalid, tidx, tvalid)
             cx_, ce_, rat = enc_credit(c, enc, pred, tenc, Xcr, *cr, vc)
             row = {"step": it + 1, "loss": loss, "ema": float(m), "feat_std": float(fs[:512].std(0).mean()), "eff_rank": V.eff_rank(fs[:512]),
-                   "cka_tenc_v0": LV.linear_cka(fs, Fv0), "disp_enc": float(np.linalg.norm(flat(enc) - we0) / np.linalg.norm(we0)),
+                   "cka_tenc_v0": LV.linear_cka(fs, Fv0), "cka_ctx_v0": LV.linear_cka(V.features(enc, Xte[:1000], vc), Fc0), "disp_enc": float(np.linalg.norm(flat(enc) - we0) / np.linalg.norm(we0)),
                    "disp_tenc": float(np.linalg.norm(flat(tenc) - wt0) / np.linalg.norm(wt0)), "gain_med": float(gs[1]), "gain_max": float(gs[2]),
                    "rho_used_med": float(rmed), "ctx_cos_bp": float(cx_), "enc_cos_bp": float(ce_), "enc_ratio_bp": float(rat),
                    "sec": round(time.time() - t0), "peak_gib": round((jax.devices()[0].memory_stats() or {}).get("peak_bytes_in_use", 0) / 2 ** 30, 2)}
@@ -176,12 +190,11 @@ def run(c, out_dir, root):
     enc, pred, tenc = state[:3]
     for n, o in (("context_encoder", enc), ("target_encoder", tenc), ("predictor", pred)):
         eqx.tree_serialise_leaves(os.path.join(out_dir, n + ".eqx"), o)
-    sm = c.max_steps > 0                         # smoke: slices only
-    Xg, yg, Xt, yt = (Xtr[:5000], ytr[:5000], Xte[:1000], yte[:1000]) if sm else (Xtr, ytr, Xte, yte)
     ev = (Xev[:400], yev[:400], Xtr[:1000], ytr[:1000]) if sm else (Xev, yev, Xtr[:5000], ytr[:5000])
     rep = {"cfg": dc.asdict(c), "commit": commit, "source_predictor": src, "steps": stop, "smoke_slices": sm,
            "probe_target": probes(tenc, vc, Xg, yg, Xt, yt), "probe_context": probes(enc, vc, Xg, yg, Xt, yt),
-           "cka_tenc_v0_end": LV.linear_cka(V.features(tenc, Xte[:1000], vc), Fv0),
+           "cka_tenc_v0_end": LV.linear_cka(V.features(tenc, Xte[:1000], vc), Fv0), "cka_ctx_v0_end": LV.linear_cka(V.features(enc, Xte[:1000], vc), Fc0),
+           **(json.load(open(sp)) if c.damage_blocks > 0 else {}),
            "suite_secondary": A.evaluate(pred, enc, tenc, vc, *ev)[0], "suite_v0_targets_secondary": A.evaluate(pred, enc, tenc0, vc, *ev)[0], "log": log}
     V.save_json(os.path.join(out_dir, "report.json"), rep)
     print("RESULT", json.dumps({"linear_t": rep["probe_target"]["linear"], "linear_c": rep["probe_context"]["linear"], "cka_v0": rep["cka_tenc_v0_end"]}), flush=True)
