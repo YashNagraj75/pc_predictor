@@ -78,7 +78,10 @@ DEC=$($PY - "$B" "$(dir epc_alm_r1 0)" "$JOBDIR" <<'PYX' | tee -a "$L" | tail -1
 import json, math, os, statistics as S, sys
 B, d, J = sys.argv[1:]
 e7 = [json.load(open(f"{B}/epc_alm_blk4_d10_lr3e-3_e25_full_s{s}_T20g12/report.json"))["eval"]["clean"]["nmse"] for s in (0, 1, 2)]
-m, s = S.mean(e7), S.stdev(e7); assert abs(m - 0.2123) < 5e-5 and abs(s - 0.0130) < 5e-5, (m, s)   # the pre-registered values
+m, s = S.mean(e7), S.stdev(e7); assert abs(m - 0.2123) < 1e-4 and abs(s - 0.0130) < 1e-4, (m, s)   # the pre-registered values
+# Correction 2026-12-19 (user OK): the pre-registration wrote s = 0.0130 but the true SD is 0.012926 (rounds to 0.0129); the
+# old 5e-5 check failed on that rounding and the job exited before D1.  The thresholds use the computed m and s, as before;
+# E1's clean nmse (0.678) is far past the fail line (0.30) whichever rounding is used.
 out = {"E7": e7, "E7_mean": m, "E7_sd": s, "same_max": m + s, "fail_min": 0.30}
 if os.path.exists(d + "/diverged.json"):
     out.update(E1=None, decision="FAIL", why="diverged")
