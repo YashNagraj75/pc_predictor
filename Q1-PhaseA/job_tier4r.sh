@@ -93,7 +93,8 @@ for a in $ARMS; do                                # smoke: 6 steps, then resume 
   SP=$($PY -c "import json,sys; L={r['step']: r['sec'] for r in json.load(open(sys.argv[1]))['log']}; s=(L[10]-L[7])/3; print(f'{s:.2f} s/step, {s*1950/3600:.1f} h per run')" $O/smoke_$a/train_log.json 2>/dev/null)
   touch $O/smoke_$a/.ok; log "smoke $a ok: speed ${SP:-?}; $(grep RESULT "$J/smoke_$a.log" | tail -1)"
 done
-DMG=$($PY -c "import json,sys; r=json.load(open(sys.argv[1])); print(r['feat_mse_ctx_v0_start'])" $O/smoke_bpfpc/start_probe.json 2>/dev/null)
+A1=${ARMS%% *}                                    # damage is identical across arms of a seed: read it from the first arm's smoke
+DMG=$($PY -c "import json,sys; r=json.load(open(sys.argv[1])); print(r['feat_mse_ctx_v0_start'])" $O/smoke_$A1/start_probe.json 2>/dev/null)
 log "damage check (amendment 1): feature MSE to V0's context features at the damaged start = ${DMG:-?} (need >= 0.5)"
 $PY -c "import sys; sys.exit(0 if float(sys.argv[1]) >= 0.5 else 1)" "${DMG:-0}" || { log "DAMAGE TOO SMALL (feature MSE < 0.5): stop"; exit 8; }
 summarise() {
