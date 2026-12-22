@@ -110,6 +110,7 @@ class ACfg:
     log_gain: int = 0            # 1: log the output gain at every log step for BP arms too (tier 1; BP never uses it)
     early_every: int = 0         # >0: also keep the predictor every this many steps up to step 400 (<out>/epochs/stepNNNN.eqx)
     sched_steps: int = 0         # >0: the whole schedule (warmup = total // 5, cosine to the end) is this many steps (tier 1 ladder)
+    v0_dir: str = V0_DIR         # the frozen encoders; their dataset (VCfg.dataset) is the one used
     pert_file: str = ""          # bp_ou: json with per-group scales and the OU correlation
 
 
@@ -245,9 +246,9 @@ def drop_context(rng, cidx, cvalid, frac):       # remove a fraction of the vali
 
 def corrupt(rng, X, kind):
     X = X.copy()
-    if kind == "square":                         # black square, 25% of the image area (16 x 16 px)
+    if kind == "square":                         # black square, 25% of the image area
         for b in range(len(X)):
-            r, c = rng.integers(0, 17, 2); X[b, r:r + 16, c:c + 16] = 0.0
+            h = X.shape[1] // 2; r, c = rng.integers(0, h + 1, 2); X[b, r:r + h, c:c + h] = 0.0   # 16 x 16 px at 32 px
     elif kind == "noise":
         X = X + 0.2 * rng.standard_normal(X.shape).astype(np.float32)
     return X
@@ -307,10 +308,10 @@ def save_epoch(out_dir, tag, pred, overwrite=True):  # atomic: a crash never lea
 
 def run(a, out_dir):
     os.makedirs(out_dir, exist_ok=True)
-    vc, enc, tenc, meta = load_encoders()
-    Xtr, ytr, Xte, yte = D.load_cifar10(n_train=-1, n_test=2000, seed=0)
+    vc, enc, tenc, meta = load_encoders(a.v0_dir)
+    Xtr, ytr, Xte, yte = D.IMAGE_SETS[vc.dataset](n_train=-1, n_test=2000, seed=0)
     if a.split == "val":
-        Xtr, ytr, Xev, yev = Xtr[:45000], ytr[:45000], Xtr[45000:], ytr[45000:]
+        Xtr, ytr, Xev, yev = Xtr[:-5000], ytr[:-5000], Xtr[-5000:], ytr[-5000:]   # CIFAR-10: 45k / 5k
     else:
         Xev, yev = Xte, yte
     Xknn, yknn = Xtr[:5000], ytr[:5000]
@@ -333,7 +334,7 @@ def run(a, out_dir):
     src = ck if os.path.exists(ck) else (ckp if os.path.exists(ckp) else None)
     if src:                                      # rho and the last gain are restored, so a resumed run is exact
         prev = json.load(open(logf)) if os.path.exists(logf) else {"cfg": dc.asdict(a), "log": []}
-        same = lambda d: {"arch": "vit", "epoch_ckpts": 0, "log_gain": 0, "early_every": 0, "sched_steps": 0, "pert_file": "", "stop_cos": 0.0, "stop_window": 1000, "fixed_rho": 0.0,
+        same = lambda d: {"arch": "vit", "epoch_ckpts": 0, "log_gain": 0, "early_every": 0, "sched_steps": 0, "pert_file": "", "stop_cos": 0.0, "stop_window": 1000, "fixed_rho": 0.0, "v0_dir": V0_DIR,
                           **{x: y for x, y in d.items() if x not in ("max_steps", "deadline_min")}}   # older checkpoints: defaults
         assert same(prev["cfg"]) == same(dc.asdict(a)), "config changed since the checkpoint"
         (state, r_, g_), st = eqx.tree_deserialise_leaves(src, ((state, jnp.float32(0), jnp.zeros(3)), jnp.int32(0)))

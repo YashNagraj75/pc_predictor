@@ -90,6 +90,17 @@ def load_cifar10(root="../data", n_train=-1, n_test=2000, seed=0):
     return _subsets(Xtr, ytr, Xte, yte, n_train, n_test, seed)
 
 
+# Tiny ImageNet (200 classes, 64 x 64): the uint8 cache written by prep_tiny.py.  The official validation set (10k) is the test
+# set, since the official test labels are not public.  Seeded random subsets as above.
+def load_tiny(root="../data", n_train=-1, n_test=2000, seed=0):
+    z = np.load(os.path.join(root, "tiny-imagenet", "tiny64.npz"))
+    f = lambda k: z[k].astype(np.float32) / 255.0
+    return _subsets(f("Xtr"), z["ytr"].astype(np.int32), f("Xte"), z["yte"].astype(np.int32), n_train, n_test, seed)
+
+
+IMAGE_SETS = {"cifar10": load_cifar10, "tiny": load_tiny}   # the I-JEPA pipeline's datasets (VCfg.dataset)
+
+
 def load_dataset(cfg):
     if cfg.dataset == "galaxy10":
         return load_galaxy10(cfg.root, cfg.n_train, cfg.n_test, cfg.seed)

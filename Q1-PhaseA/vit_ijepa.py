@@ -38,6 +38,7 @@ class VCfg:
     seed: int = 0
     n_train: int = -1           # full CIFAR-10 training set
     max_steps: int = 0          # >0: stop early (smoke), schedule unchanged
+    dataset: str = "cifar10"    # cifar10 (32 px, patch 4) | tiny (Tiny ImageNet, 64 px, patch 8): both an 8 x 8 grid
 
     @property
     def grid(self):
@@ -292,8 +293,13 @@ def augment(rng, X):
     return _augment(jax.random.PRNGKey(int(rng.integers(0, 2 ** 31 - 1))), jnp.asarray(X))
 
 
-def standardise(X):
-    return (X - CIFAR_MEAN) / CIFAR_STD
+TINY_MEAN = np.array([0.4802, 0.4481, 0.3975], np.float32)      # pixel statistics of the training set (prep_tiny.py checks them)
+TINY_STD = np.array([0.2770, 0.2691, 0.2821], np.float32)
+
+
+def standardise(X):                              # the dataset follows from the image size (32: CIFAR-10, 64: Tiny ImageNet)
+    s = X.shape[-2]; assert s in (32, 64), X.shape
+    return (X - CIFAR_MEAN) / CIFAR_STD if s == 32 else (X - TINY_MEAN) / TINY_STD
 
 
 def init(cfg):
@@ -359,11 +365,16 @@ def gate_report(tenc, cfg, Xtr, ytr, Xte, yte):
         out[name] = {**knn_both(Ftr, ytr, Fte, yte), "linear": PR.class_probe(Ftr, ytr, Fte, yte)["accuracy"], "eff_rank": eff_rank(Fte),
                      "min_over_median_std": float(sd.min() / np.median(sd)), "finite": bool(np.all(np.isfinite(Fte)))}
         print("GATE", name, json.dumps(out[name]), flush=True)
-    Ptr, Pte = standardise(Xtr).reshape(len(Xtr), -1), standardise(Xte).reshape(len(Xte), -1)
+    tiny = cfg.dataset == "tiny"                 # raw pixels at 32 px in both cases (Tiny ImageNet: 2 x 2 means)
+    px = (lambda X: X.reshape(len(X), 32, 2, 32, 2, 3).mean((2, 4), dtype=np.float32)) if tiny else (lambda X: X)
+    Ptr, Pte = px(standardise(Xtr)).reshape(len(Xtr), -1), px(standardise(Xte)).reshape(len(Xte), -1)
     out["raw_pixels"] = {**knn_both(Ptr, ytr, Pte, yte), "linear": PR.class_probe(Ptr, ytr, Pte, yte)["accuracy"]}
     t = out["trained"]; ref = [out[f"random_init_{r}"] for r in range(3)] + [out["raw_pixels"]]
     out["bar_knn_centred"] = max(r["knn_centred"] for r in ref) + 0.05
     out["bar_linear"] = max(max(r["linear"] for r in ref) + 0.05, 0.55)
+    if tiny:                                     # tiny_prereg.md: 200 classes, so relative bars (fixed before the run)
+        out["bar_knn_centred"] = 1.5 * max(r["knn_centred"] for r in ref)
+        out["bar_linear"] = max(1.5 * max(r["linear"] for r in ref), max(r["linear"] for r in ref) + 0.05)
     out["pass"] = bool(t["finite"] and t["knn_centred"] >= out["bar_knn_centred"] and t["linear"] >= out["bar_linear"]
                        and t["eff_rank"] >= 0.1 * cfg.dim and t["min_over_median_std"] >= 0.05)
     return out
@@ -391,7 +402,8 @@ def save_json(path, obj):
 
 def train(cfg, out_dir, log_every=200, ckpt_every_epochs=5, knn_every_epochs=25):
     os.makedirs(out_dir, exist_ok=True)
-    Xtr, ytr, Xte, yte = D.load_cifar10(n_train=cfg.n_train, n_test=-1, seed=0)
+    Xtr, ytr, Xte, yte = D.IMAGE_SETS[cfg.dataset](n_train=cfg.n_train, n_test=-1, seed=0)
+    assert Xtr.shape[1] == cfg.img, (Xtr.shape, cfg.img)
     spe = len(Xtr) // cfg.batch
     opt, total = optimiser(cfg, spe)
     enc, pred, tenc = init(cfg)
@@ -400,7 +412,7 @@ def train(cfg, out_dir, log_every=200, ckpt_every_epochs=5, knn_every_epochs=25)
     ck, logf = os.path.join(out_dir, "ckpt.eqx"), os.path.join(out_dir, "train_log.json")
     if os.path.exists(ck):                       # resume: weights, optimiser and step from the same file
         prev = json.load(open(logf))
-        same = lambda d: {k: v for k, v in d.items() if k != "max_steps"}
+        same = lambda d: {"dataset": "cifar10", **{k: v for k, v in d.items() if k != "max_steps"}}
         assert same(prev["cfg"]) == same(json.loads(json.dumps(dc.asdict(cfg)))), "config changed since the checkpoint"
         state, st = eqx.tree_deserialise_leaves(ck, (state, jnp.int32(0)))
         step0, log = int(st), [r for r in prev["log"] if r["step"] <= int(st)]
@@ -451,8 +463,10 @@ if __name__ == "__main__":
     ap.add_argument("--seed", type=int, default=0); ap.add_argument("--max-steps", type=int, default=0)
     ap.add_argument("--n-train", type=int, default=-1); ap.add_argument("--lr", type=float, default=5e-4)
     ap.add_argument("--batch", type=int, default=256); ap.add_argument("--smoke", action="store_true")
+    ap.add_argument("--dataset", choices=tuple(D.IMAGE_SETS), default="cifar10")
     a = ap.parse_args()
-    cfg = VCfg(epochs=a.epochs, warmup=a.warmup, depth=a.depth, seed=a.seed, max_steps=a.max_steps, n_train=a.n_train, lr=a.lr, batch=a.batch)
+    cfg = VCfg(epochs=a.epochs, warmup=a.warmup, depth=a.depth, seed=a.seed, max_steps=a.max_steps, n_train=a.n_train, lr=a.lr, batch=a.batch,
+               **({"dataset": "tiny", "img": 64, "patch": 8} if a.dataset == "tiny" else {}))
     rep = train(cfg, a.out)
     if a.smoke:                                  # smoke: training finite and features not collapsed; gate printed, not required
         sys.exit(0 if rep is not None else 3)
