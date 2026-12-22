@@ -22,7 +22,7 @@ This fits about $1.0 + 0.41\,T + 0.42\,g$ seconds, so lowering $T$ alone leaves 
 | A | 10 | 4 |
 | B | 5 | 4 |
 
-Order: A seed 0, B seed 0, A seeds 1-2, B seeds 1-2. If seed 0 of a setting fails, its seeds 1-2 are not started and the user decides.
+Order: A seed 0, B seed 0, A seeds 1-2, B seeds 1-2. **User decision, 2026-12-22, before any run started: only seed 0 of A and B runs now; seeds 1-2 follow only if the user decides so after seeing seed 0.** The one-seed readings below apply until then. If seed 0 of a setting fails, its seeds 1-2 are not started and the user decides.
 
 **Reference (existing runs, $T=20$, $g=12$).** Clean test nmse 0.1987 / 0.2245 / 0.2136: mean 0.2123, s.d. 0.0129. BP: 0.1897. Centred kNN of the predictions: 0.5535 / 0.5450 / 0.5530, mean 0.5505.
 

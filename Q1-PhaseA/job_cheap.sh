@@ -34,5 +34,6 @@ run() {  # T seed
   elif [ -f $d/diverged.json ]; then log "  DIVERGED"; else log "  did not finish"; fail=1; fi
   $PY cheap_summary.py $B "$JOBDIR/cheap_summary.json" >> "$L" 2>&1 || fail=1; cp "$JOBDIR/cheap_summary.json" $B/
 }
-run 10 0; run 5 0; run 10 1; run 10 2; run 5 1; run 5 2
+run 10 0; run 5 0
+if [ "${ALL_SEEDS:-0}" = 1 ]; then run 10 1; run 10 2; run 5 1; run 5 2; fi     # off by default: user 2026-12-22, seed 0 first
 log "CHEAP DONE fail=$fail"; exit $fail
