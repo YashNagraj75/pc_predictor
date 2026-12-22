@@ -8,7 +8,13 @@ QUICK = os.environ.get("DIAL_QUICK") == "1"           # CPU logic test only
 KS = (0.25, 1.0, 4.0, 16.0, 64.0); TS = (5, 10, 20, 40); TX = (80, 160); GI = 12
 if QUICK: KS, TS, TX = (1.0, 4.0), (5, 20), (40,)
 NB, BS, CH = (1, 4, 4) if QUICK else (4, 32, 32)
-CELLS = [(k, al, T) for k in KS for al in (1.0, 0.0) for T in TS] + [(4.0, al, T) for al in (1.0, 0.0) for T in TX]
+CELLS = [(k, al, T) for T in TS for k in KS for al in (1.0, 0.0)] + [(4.0, al, T) for T in TX for al in (1.0, 0.0)]
+
+
+class K(eqx.Module):                                  # k as a traced value (one compilation per T): stands in for epc_core's rho_rel,
+    v: jax.Array                                      # which is only compared with 0 and divides the gain
+    def __gt__(self, o): return True
+    def __rtruediv__(self, lam): return lam / self.v
 
 
 def fl(g):
@@ -21,7 +27,7 @@ def bp_grad(p, ctx, m, Y):
 
 
 @eqx.filter_jit
-def pc_grad(p, ctx, m, Y, alpha, T, k):               # the training rule's weight update; alpha, T, k static
+def pc_grad(p, ctx, m, Y, alpha, T, k):               # the training rule's weight update; T static
     g, _, en, rb = P.grads(p, ctx, *m, Y, "epc", rho=jnp.float32(1.0), alpha=alpha, T=T, chunk=CH, gn_iters=GI, rho_rel=k, return_rho=True)
     return fl(g), rb
 
@@ -76,10 +82,10 @@ def main(root, out):
         for k, al, T in CELLS:
             G, NC, RH = [], [], []
             for b in batches:
-                g, _ = pc_grad(p, *b, al, T, k); c, rh = node_cos(p, *b, al, T, k)
+                g, _ = pc_grad(p, *b, jnp.float32(al), T, K(jnp.float32(k))); c, rh = node_cos(p, *b, jnp.float32(al), T, K(jnp.float32(k)))
                 G.append(np.asarray(g)); NC.append(np.asarray(c).ravel()); RH.append(np.asarray(rh).ravel())
             nc, rh = np.concatenate(NC).astype(float), np.concatenate(RH).astype(float); kap = 1.0 + lam / rh; bd = 2 * np.sqrt(kap) / (kap + 1)
-            upd[(k, al, T)] = G
+            upd[(k, al, T)] = G; print("CELL", cn, k, al, T, round(time.time() - t0), "s", flush=True)
             r["cells"][f"k{k:g}_m{int(al)}_T{T}"] = {"k": k, "mult": int(al), "T": T, "cos_bp": float(np.mean([cosf(x, y) for x, y in zip(G, gb)])),
                 "cos_bp_batches": [cosf(x, y) for x, y in zip(G, gb)], "size": float(np.mean([np.linalg.norm(x) / np.linalg.norm(y) for x, y in zip(G, gb)])),
                 "node_cos": nc.tolist(), "bound": bd.tolist(), "rho": rh.tolist(), "frac_ge_bound": float(np.mean(nc >= bd - 0.01)), "finite": bool(np.all(np.isfinite(nc)) and all(np.all(np.isfinite(x)) for x in G))}
