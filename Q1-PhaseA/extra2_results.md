@@ -28,4 +28,19 @@ The $\rho=1000$ run, which follows BP's gradient, matches BP step 975 (median ov
 - Section 6: add the negative control ($\rho=1000$ matches step 975) next to the lag claim, and to Appendix F.
 - Appendix D: add the dial table and the rounding sensitivity of seed 1.
 
-## C. Fixed $\rho=100$: running
+## C. Fixed $\rho=100$, seed 0, 2026-12-23
+
+| seed 0 | clean nmse | centred kNN | median gain, last logs | cos to BP, last log |
+|---|---|---|---|---|
+| BP | 0.1897 | 0.5550 | not used | 1 |
+| $\rho=1000$ | 0.1897 | 0.5535 | 291 | 1.000 |
+| $\rho=\lambda/4$ per prediction | 0.1987 | 0.5535 | 8.6e4 | 0.970 |
+| $\rho=100$ | 0.2128 | 0.5500 | 3.7e5 | 0.343 |
+
+$v=0.2128\le0.2253$, share of logs with $\lambda>400$: $s=0.54\ge0.30$, no collapse log. **Reading as pre-registered: "training succeeded with the precision below a quarter of the gain for much of the run: keeping up is not needed".** The draft's condition must be rewritten.
+
+What happened: until step 2200 the gain stayed at 240-730 and the cosine at 0.996 or above. From step 2400 the cosine was unstable (0.51-0.998). From step 3600 the gain was 6e4-4e5, the cosine 0.33-0.60, and the update about 3% of BP's in size. The run still did not fail.
+
+Not part of the reading: the runaway came late, under a decaying learning rate, so an early one could still be fatal. At $\rho=1$ the gain passed 1e6 within 1600 steps and training failed. The error is worse than at $\rho=1000$ on the same seed. One seed.
+
+Path test (descriptive): matched BP step 83 (72-87), verdict "mixed"; between gain-matched PC (57 / 45 / 35) and $\rho=1000$ (975).
