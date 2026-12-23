@@ -39,7 +39,7 @@ The $\rho=1000$ run, which follows BP's gradient, matches BP step 975 (median ov
 
 $v=0.2128\le0.2253$, share of logs with $\lambda>400$: $s=0.54\ge0.30$, no collapse log. **Reading as pre-registered: "training succeeded with the precision below a quarter of the gain for much of the run: keeping up is not needed".** The draft's condition must be rewritten.
 
-What happened: until step 2200 the gain stayed at 240-730 and the cosine at 0.996 or above. From step 2400 the cosine was unstable (0.51-0.998). From step 3600 the gain was 6e4-4e5, the cosine 0.33-0.60, and the update about 3% of BP's in size. The run still did not fail.
+What happened: until step 2200 the gain stayed at 240-730 and the cosine at 0.996 or above. From step 2400 the cosine was unstable (0.51-0.998). From step 3600 the gain was 6e4-4e5, the cosine 0.33-0.60, and the update 20% of BP's in size at step 3600 and 3-4% after it. The run still did not fail.
 
 Not part of the reading: the runaway came late, under a decaying learning rate, so an early one could still be fatal. At $\rho=1$ the gain passed 1e6 within 1600 steps and training failed. The error is worse than at $\rho=1000$ on the same seed. One seed.
 
