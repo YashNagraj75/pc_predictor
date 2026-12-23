@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Cheaper inference in training (user OK 2026-12-22; readings: cheap_prereg.md).   bash job_cheap.sh <root> <jobdir>
-#   0 GPU-vs-CPU gradient gate and a 3-step smoke of both settings (fatal); then T10g4 s0, T5g4 s0, T10g4 s1 s2, T5g4 s1 s2.
+#   0 GPU-vs-CPU gradient gate and a 3-step smoke of both settings (fatal); then the T:seed list RUNS (default 10:0 5:0).
 #   A setting whose seed 0 failed (diverged or nmse >= 0.25) is not continued.  Resumable: finished/diverged runs are skipped.
 set +e; set -u
 mkdir -p "$2" || exit 2; P=$(readlink -f "$1"); JOBDIR=$(readlink -f "$2"); cd "$P/Q1-PhaseA" || exit 2
@@ -34,6 +34,5 @@ run() {  # T seed
   elif [ -f $d/diverged.json ]; then log "  DIVERGED"; else log "  did not finish"; fail=1; fi
   $PY cheap_summary.py $B "$JOBDIR/cheap_summary.json" >> "$L" 2>&1 || fail=1; cp "$JOBDIR/cheap_summary.json" $B/
 }
-run 10 0; run 5 0
-if [ "${ALL_SEEDS:-0}" = 1 ]; then run 10 1; run 10 2; run 5 1; run 5 2; fi     # off by default: user 2026-12-22, seed 0 first
+for r in ${RUNS:-10:0 5:0}; do run ${r%%:*} ${r##*:}; done     # T:seed list; finished runs (report.json) are skipped
 log "CHEAP DONE fail=$fail"; exit $fail

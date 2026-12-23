@@ -52,3 +52,9 @@ If fewer than 3 seeds finish and none failed: only "works on $n$ seed(s)" or "le
 - Cosine of one weight update to BP's gradient at the three trained gain-matched predictors, $g=12$: $T=5$ 0.977 / 0.951 / 0.895; $T=10$ 0.979 / 0.926 / 0.983; $T=20$ 0.962 / 0.786 / 0.942 (`extra2_results.md`).
 
 **Not done:** learning-rate searches, $T=5$ or 10 with $g=12$, warm-started power iterations, other architectures.
+
+## Amendment 1 (2026-12-23, after seed 0, before any run of seeds 1-2)
+
+Seed 0 gave 0.1995 (A) and 0.2101 (B); see `cheap_results.md`. The user asked to continue the 5-step setting (B); seeds 1 and 2 of B run on a new A6000, together with the same seeds of A, which the paired comparison needs (proposed by the assistant; the user can drop A before the launch). Order: B seed 1, A seed 1, B seed 2, A seed 2 (paired by seed, so an early stop still leaves complete pairs). Settings, thresholds and readings are unchanged.
+
+Added because of what seed 0 showed, descriptive only: the largest median gain in each run and the number of logs with cosine to BP below 0.9. At seed 0 the gain under B reached 2.7e8, under A 6.8e3.

@@ -2,6 +2,7 @@
 # Fresh rented GPU box -> job_cheap.sh in tmux "cheap" and the results backup in tmux "backup".
 #   bash setup_cheap_box.sh <commit_sha> <cheap_inputs.tgz> <sha256 of it>     (safe to run again)
 set -euo pipefail
+NAME=${NAME:-a6000-cheap}; RUNS=${RUNS:-10:0 5:0}     # backup folder name; T:seed list
 SHA="$1"; IN="$2"; INSHA="$3"; R=$HOME/pc_predictor; J=$HOME/jobs/cheap; mkdir -p "$J"
 command -v tmux >/dev/null && command -v rsync >/dev/null || { S=$([ $(id -u) = 0 ] || echo sudo); $S apt-get -qq update; $S apt-get -qq install -y tmux rsync git curl; }
 echo "$INSHA  $IN" | sha256sum -c -
@@ -24,7 +25,7 @@ X
 ); }
 check || { curl -fsSL --retry 3 -o /tmp/c10.tgz https://www.cs.toronto.edu/~kriz/cifar-10-python.tar.gz; tar xzf /tmp/c10.tgz -C data/cifar10; check; }
 echo "CIFAR-10 verified"
-tmux has-session -t cheap 2>/dev/null || tmux new-session -d -s cheap "bash $R/Q1-PhaseA/job_cheap.sh $R $J 2>&1 | tee -a $J/console.log; exec bash"
+tmux has-session -t cheap 2>/dev/null || tmux new-session -d -s cheap "RUNS='$RUNS' bash $R/Q1-PhaseA/job_cheap.sh $R $J 2>&1 | tee -a $J/console.log; exec bash"
 [ -f $HOME/.ssh/pcp_runs_deploy ] || { mkdir -p $HOME/.ssh; chmod 700 $HOME/.ssh; ssh-keygen -q -t ed25519 -N '' -C "$(hostname)-cheap" -f $HOME/.ssh/pcp_runs_deploy; }
-tmux has-session -t backup 2>/dev/null || tmux new-session -d -s backup "cd $J && SUB=cheap DONE='CHEAP DONE' bash $R/tools/backup_push.sh a6000-cheap $J/sequence.txt; exec bash"
+tmux has-session -t backup 2>/dev/null || tmux new-session -d -s backup "cd $J && SUB=cheap DONE='CHEAP DONE' bash $R/tools/backup_push.sh $NAME $J/sequence.txt; exec bash"
 sleep 20; echo "== sequence"; cat $J/sequence.txt; echo "== deploy key (public half; add with write access to pc_predictor-runs)"; cat $HOME/.ssh/pcp_runs_deploy.pub
