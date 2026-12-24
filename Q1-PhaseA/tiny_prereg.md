@@ -44,3 +44,15 @@ Statistic: clean test nmse. $g_s$ is PC seed $s$'s error over the BP mean, minus
 **Compute check.** The job runs the existing GPU-against-CPU gradient gate first.
 
 **Not done:** standard PC, the ablation arms, the path test and the ResNet on this dataset.
+
+## Amendment 1 (2026-12-24, before any PC run at $T=10$ on this dataset)
+
+**User decision:** the main PC runs on Tiny ImageNet use $T=10$ inference steps and $g=4$ power iterations, seeds 0-2. All else is as above ($\rho=\max(1,\lambda/4)$ per prediction, multipliers, lr $3\times10^{-3}$, stop rule, BP seeds 0-2 already done: 0.2437 / 0.2437 / 0.2436).
+
+**Why, and what was known.** On CIFAR-10, $T=10$, $g=4$ gave 0.1995 / 0.1996 (seeds 0, 1; seed 2 running) against 0.1987 / 0.2245 / 0.2136 at $T=20$, $g=12$, with no collapse. Here, the $T=20$ seed 0 collapsed at about step 2000 (loss 0.45; 0.39 at step 3600, BP 0.13). The change was therefore made after seeing $T=20$ fail, and the paper says so. It also departs from the condition above: reading A3 said that the update changes at $T=10$.
+
+**$T=20$.** Seed 0 is paused at its step-3900 checkpoint (exactly resumable) and finished after the runs below; it is reported with the original rule. Its seeds 1 and 2 are not run unless the user decides so; the original three-seed reading is then "not completed".
+
+**Readings for $T=10$:** the table above, unchanged (fail: $g_s\ge1$, divergence or the stop rule; "similar gap": $\bar g\le0.20$).
+
+**Collapse data.** The whole training state is kept every 10 steps. If a $T=10$ seed collapses (a log after step 400 with median gain below 1 or loss above 0.35), its snapshots are kept and studied by steps 2 and 3 of `collapse_prereg.md` (branch S then becomes $T=5$), and the CIFAR-10 replay is not started before the user decides. If none collapses, the snapshots are deleted and the CIFAR-10 seed 1 replay runs next.
