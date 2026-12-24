@@ -112,6 +112,8 @@ class ACfg:
     sched_steps: int = 0         # >0: the whole schedule (warmup = total // 5, cosine to the end) is this many steps (tier 1 ladder)
     v0_dir: str = V0_DIR         # the frozen encoders; their dataset (VCfg.dataset) is the one used
     pert_file: str = ""          # bp_ou: json with per-group scales and the OU correlation
+    watch_from: int = 0          # >0: from this step on, keep the whole training state every watch_every steps (<out>/watch/stepNNNN.eqx)
+    watch_every: int = 10        # ... for the collapse study; the training itself is unchanged
 
 
 def load_encoders(v0_dir=V0_DIR):
@@ -334,7 +336,7 @@ def run(a, out_dir):
     src = ck if os.path.exists(ck) else (ckp if os.path.exists(ckp) else None)
     if src:                                      # rho and the last gain are restored, so a resumed run is exact
         prev = json.load(open(logf)) if os.path.exists(logf) else {"cfg": dc.asdict(a), "log": []}
-        same = lambda d: {"arch": "vit", "epoch_ckpts": 0, "log_gain": 0, "early_every": 0, "sched_steps": 0, "pert_file": "", "stop_cos": 0.0, "stop_window": 1000, "fixed_rho": 0.0, "v0_dir": V0_DIR,
+        same = lambda d: {"arch": "vit", "epoch_ckpts": 0, "log_gain": 0, "early_every": 0, "sched_steps": 0, "pert_file": "", "stop_cos": 0.0, "stop_window": 1000, "fixed_rho": 0.0, "v0_dir": V0_DIR, "watch_from": 0, "watch_every": 10,
                           **{x: y for x, y in d.items() if x not in ("max_steps", "deadline_min")}}   # older checkpoints: defaults
         assert same(prev["cfg"]) == same(dc.asdict(a)), "config changed since the checkpoint"
         (state, r_, g_), st = eqx.tree_deserialise_leaves(src, ((state, jnp.float32(0), jnp.zeros(3)), jnp.int32(0)))
@@ -373,6 +375,9 @@ def run(a, out_dir):
             pred, ost, en, zz = stepf(pred, ost, ctx, cidx, cvalid, tidx, tvalid, Y, jnp.float32(rho), key, state[2]); state = (pred, ost, zz)
         else:
             pred, ost, en = stepf(pred, ost, ctx, cidx, cvalid, tidx, tvalid, Y, jnp.float32(rho), key); state = (pred, ost)
+        if a.watch_from and it + 1 >= a.watch_from and (it + 1) % a.watch_every == 0:
+            os.makedirs(os.path.join(out_dir, "watch"), exist_ok=True)
+            V.save_ckpt(os.path.join(out_dir, "watch", f"step{it + 1:04d}.eqx"), (state, jnp.float32(rho), jnp.asarray(gs, jnp.float32)), it + 1)
         if a.early_every and (it + 1) % a.early_every == 0 and it + 1 <= 400:
             save_epoch(out_dir, f"step{it + 1:04d}", pred)
         if (it + 1) % LOG_EVERY == 0 or it == step0 or it + 1 == stop:
