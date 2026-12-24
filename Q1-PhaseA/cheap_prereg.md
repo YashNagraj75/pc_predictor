@@ -58,3 +58,13 @@ If fewer than 3 seeds finish and none failed: only "works on $n$ seed(s)" or "le
 Seed 0 gave 0.1995 (A) and 0.2101 (B); see `cheap_results.md`. The user asked to continue the 5-step setting (B); seeds 1 and 2 of B run on a new A6000, together with the same seeds of A, which the paired comparison needs (proposed by the assistant; the user can drop A before the launch). Order: B seed 1, A seed 1, B seed 2, A seed 2 (paired by seed, so an early stop still leaves complete pairs). Settings, thresholds and readings are unchanged.
 
 Added because of what seed 0 showed, descriptive only: the largest median gain in each run and the number of logs with cosine to BP below 0.9. At seed 0 the gain under B reached 2.7e8, under A 6.8e3.
+
+## Amendment 2 (2026-12-24, before any ResNet run at these settings)
+
+User decision: run setting A ($T=10$, $g=4$) on the ResNet predictor as well (20 blocks, lr $3\times10^{-3}$, not searched again, 25 epochs, seeds 0-2, in that order; job `job_cheap_rn.sh`). Known when this was written: transformer A 0.1995 / 0.1996 (seeds 0, 1; seed 2 running) and B 0.2101 / 0.2108 / 0.2046.
+
+**Reference (existing ResNet runs, $T=20$, $g=12$).** Clean nmse 0.3178 / 0.3342 / 0.3436: mean 0.3319, s.d. 0.0131. BP (lr $10^{-2}$): 0.2494. Centred kNN 0.5435 / 0.5405 / 0.5480, mean 0.5440. Standard PC: 0.5613.
+
+**Failed seed:** diverged, or clean nmse $\ge 0.40$. **Limit for "no worse":** mean nmse $\le 0.3450$ (reference mean + 1 s.d.). The readings and their order are those of the main table; the kNN flag is a mean below 0.5240. If seed 0 fails, seeds 1-2 are not started.
+
+**Budget.** The rented machine has about 12.8 h left after the transformer runs, against an estimated 12.9 h for three seeds. Seed 2 may be cut off; its checkpoint is backed up so that it can be resumed. A seed that is not finished is reported as not run, whatever its loss.

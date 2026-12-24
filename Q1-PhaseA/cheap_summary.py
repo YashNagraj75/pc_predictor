@@ -2,6 +2,10 @@ import json, math, os, sys
 # Readings of cheap_prereg.md.   python cheap_summary.py <runs dir> <out.json>
 REF = {"nmse": [0.1987, 0.2245, 0.2136], "mean": 0.2123, "sd": 0.0129, "bp": 0.1897, "knn_centred": 0.5505}
 LIM, FAIL = 0.2252, 0.25
+FMT = "epc_alm_blk4_d10_lr3e-3_e25_full_s{s}_{t}"
+if os.environ.get("ARCH") == "resnet":            # amendment 2
+    REF = {"nmse": [0.3178, 0.3342, 0.3436], "mean": 0.3319, "sd": 0.0131, "bp": 0.2494, "knn_centred": 0.5440}
+    LIM, FAIL, FMT = 0.3450, 0.40, "epc_alm_blk4_d20_lr3e-3_e25_full_s{s}_{t}"
 SET = {"A_T10g4": "T10g4", "B_T5g4": "T5g4"}
 
 
@@ -34,7 +38,7 @@ def reading(rows):
 def main(B, out):
     S = {"reference": REF}
     for k, t in SET.items():
-        rows = [r for s in (0, 1, 2) if (r := seed_row(f"{B}/epc_alm_blk4_d10_lr3e-3_e25_full_s{s}_{t}", s))]
+        rows = [r for s in (0, 1, 2) if (r := seed_row(B + "/" + FMT.format(s=s, t=t), s))]
         ok = [r for r in rows if r["nmse"] is not None]; m = sum(r["nmse"] for r in ok) / len(ok) if ok else None
         kn = sum(r["knn_centred"] for r in ok) / len(ok) if ok else None
         S[k] = {"seeds": rows, "mean_nmse": m, "knn_centred_mean": kn, "knn_flag_low": kn is not None and kn < REF["knn_centred"] - 0.02, "reading": reading(rows)}
