@@ -46,6 +46,8 @@ class JCfg:
     max_steps: int = 0           # >0: stop early (smoke); schedule unchanged; the end evaluation uses slices
     damage_blocks: int = 0       # REPAIR TEST: re-initialise the last K context-encoder blocks (key 1000 + seed, same for all arms)
     freeze_target: int = 0       # REPAIR TEST: 1 = targets from the intact V0 target encoder throughout (no EMA update)
+    log_every: int = 200         # the collapse rule is still read only every LOG_EVERY = 200 steps
+    watch_every: int = 0         # >0: keep the whole training state every watch_every steps in <out>/watch (collapse study)
 
 
 LOG_EVERY = 200
@@ -55,9 +57,15 @@ ENC_RULE = {"pc": "pc", "bp": "bp", "ctrl": "bp", "bpfpc": "bp", "pcenc": "pc"} 
 START = {"pc": "pc", "bp": "bp", "ctrl": "bp", "bpfpc": "pc", "pcenc": "pc"}    # source predictor of each arm
 # pcenc (repair-test review S1): PC's input credit trains the encoder, BP trains the predictor, from the PC stage-A predictor:
 #   pcenc vs bpfpc isolates the credit sent to the encoder; pc vs pcenc isolates the predictor's own weight rule.
+OLD_CFG = {"log_every": 200, "watch_every": 0}   # defaults for checkpoints and reports made before these fields existed
 PC_CKPT_EVERY = 50                               # PC-rule arms checkpoint every 50 steps (repair review ORCH S7)
 INTACT_LR = 0.1                                  # repair test: the intact encoder parameters learn at 0.1 x lr_enc (review S6)
 ARM = {"bp": "bp", "pc": "epc_alm_blk4"}
+
+
+def source_dir(RV, c, st):                       # stage-A predictor trained with the run's own T and gn_iters; stageA first, then cheap
+    n = SRC[st].format(d=c.depth, s=c.seed).replace("_T20g12", f"_T{c.T}g{c.gn_iters}")
+    return next((p for p in (os.path.join(RV, k, n) for k in ("stageA", "cheap")) if os.path.exists(p + "/predictor.eqx")), os.path.join(RV, "stageA", n))
 
 
 def lr_enc_of(c):
@@ -139,10 +147,10 @@ def run(c, out_dir, root):
     if c.damage_blocks > 0:                      # repair test: the last K blocks re-initialised
         fresh = V.Encoder(jax.random.PRNGKey(1000 + c.seed), vc); K = c.damage_blocks
         enc0 = eqx.tree_at(lambda e: e.blocks, enc0, list(enc0.blocks[:-K]) + list(fresh.blocks[-K:]))
-    st = START[c.arm]; src = os.path.join(RV, "stageA", SRC[st].format(d=c.depth, s=c.seed))
+    st = START[c.arm]; src = source_dir(RV, c, st)
     sa = json.load(open(src + "/report.json"))["cfg"]; acfg = A.ACfg(**{k: v for k, v in sa.items() if k in A.ACfg.__dataclass_fields__})
     assert acfg.arm == ARM[st] and acfg.depth == c.depth and acfg.seed == c.seed and acfg.split == "full", (acfg, c)
-    assert RULE[c.arm] == "bp" or (acfg.T == c.T and acfg.gn_iters == c.gn_iters), "PC settings must match the stage-A predictor"
+    assert st == "bp" or (acfg.T == c.T and acfg.gn_iters == c.gn_iters), "PC settings must match the stage-A predictor"
     pred0 = eqx.tree_deserialise_leaves(src + "/predictor.eqx", A.make_predictor(vc, acfg))
     Xtr, ytr, Xte, yte = D.load_cifar10(root=os.path.join(root, "data"), n_train=-1, n_test=-1, seed=0)   # V0 gate protocol: full test
     _, _, Xev, yev = D.load_cifar10(root=os.path.join(root, "data"), n_train=-1, n_test=2000, seed=0)     # stage-A suite images
@@ -154,7 +162,7 @@ def run(c, out_dir, root):
     ck, logf = os.path.join(out_dir, "ckpt.eqx"), os.path.join(out_dir, "train_log.json")
     ckp = ck.replace(".eqx", "_prev.eqx"); src_ck = ck if os.path.exists(ck) else (ckp if os.path.exists(ckp) else None)
     if src_ck:
-        prev = json.load(open(logf)); same = lambda d: {k: v for k, v in d.items() if k != "max_steps"}
+        prev = json.load(open(logf)); same = lambda d: {k: v for k, v in {**OLD_CFG, **d}.items() if k not in ("max_steps", "log_every", "watch_every")}
         assert same(prev["cfg"]) == same(dc.asdict(c)), "config changed since the checkpoint"
         state, stp = eqx.tree_deserialise_leaves(src_ck, (state, jnp.int32(0)))
         step0 = int(stp); log = [r for r in prev["log"] if r["step"] <= step0]; print("RESUME at step", step0, flush=True)
@@ -191,7 +199,11 @@ def run(c, out_dir, root):
         enc, pred, tenc, oe, op = state
         enc, pred, tenc, oe, op, rmed = stepf(enc, pred, tenc, oe, op, imgs, cidx, cvalid, tidx, tvalid, m)
         state = (enc, pred, tenc, oe, op)
-        if (it + 1) % LOG_EVERY == 0 or it == step0 or it + 1 == stop:
+        if c.watch_every and (it + 1) % c.watch_every == 0:
+            os.makedirs(os.path.join(out_dir, "watch"), exist_ok=True)
+            if finite(state[:3]):
+                V.save_ckpt(os.path.join(out_dir, "watch", f"step{it + 1:04d}.eqx"), state, it + 1)
+        if (it + 1) % c.log_every == 0 or it == step0 or it + 1 == stop:
             ctx = ctx_of(enc, imgs, cidx, cvalid, vc); Y = V.targets_of(tenc, imgs, tidx, vc)
             loss = float(V.masked_mse(A.predict(pred, ctx, cidx, cvalid, tidx, tvalid), Y, tvalid))
             fs = V.features(tenc, Xte[:1000], vc); fc = V.features(enc, Xte[:1000], vc); gs = A.gain_stats(pred, ctx, cidx, cvalid, tidx, tvalid)
@@ -204,7 +216,7 @@ def run(c, out_dir, root):
             log.append(row); print(json.dumps(row), flush=True)
             ek = "eff_rank_ctx" if c.freeze_target else "eff_rank"   # frozen target: watch the context encoder (repair review CORR SF1)
             r0 = log[0].get(ek, row[ek])
-            if not np.isfinite(loss) or (it + 1 > 1000 and row[ek] < max(2.0, 0.2 * r0)):
+            if not np.isfinite(loss) or (it + 1 > 1000 and ((it + 1) % LOG_EVERY == 0 or it + 1 == stop) and row[ek] < max(2.0, 0.2 * r0)):
                 return diverged(it + 1, "non-finite loss or collapsed features")
         if (it + 1) % spe == 0 or it + 1 == stop or (RULE[c.arm] == "pc" or ENC_RULE[c.arm] == "pc") and (it + 1) % PC_CKPT_EVERY == 0:
             if not finite(state[:3]):            # never checkpoint a non-finite state (review ORCH 2)
