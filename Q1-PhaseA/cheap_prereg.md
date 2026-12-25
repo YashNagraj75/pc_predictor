@@ -68,3 +68,7 @@ User decision: run setting A ($T=10$, $g=4$) on the ResNet predictor as well (20
 **Failed seed:** diverged, or clean nmse $\ge 0.40$. **Limit for "no worse":** mean nmse $\le 0.3450$ (reference mean + 1 s.d.). The readings and their order are those of the main table; the kNN flag is a mean below 0.5240. If seed 0 fails, seeds 1-2 are not started.
 
 **Budget.** The rented machine has about 12.8 h left after the transformer runs, against an estimated 12.9 h for three seeds. Seed 2 may be cut off; its checkpoint is backed up so that it can be resumed. A seed that is not finished is reported as not run, whatever its loss.
+
+## Amendment 3 (2026-12-25, before the end of ResNet seed 2)
+
+The rented A6000 stopped during ResNet seed 2; its last backed-up checkpoint is step 3705 of 4875. User decision: finish the run on the lab's RTX A4000 from that checkpoint, with the same code, settings and data order (`train_pred_vit.py` differs from commit `8438a6d` only by the optional snapshots, which are off). Known when this was written: seeds 0 and 1 gave 0.2691 and 0.3293; seed 2's training loss was 0.121 at step 3600 (BP 0.104, $T=20$ 0.146). The change of GPU means that the end of the run is not bit-identical to an uninterrupted one. It runs beside a Tiny ImageNet run, so its step times are not used. Readings and limits are unchanged.
