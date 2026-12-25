@@ -36,3 +36,17 @@ Files: `pc_predictor-runs/a6000-cheap/` (seed 0) and `a6000-cheap-s12/` (seeds 1
 **Paired with the 20-step run of the same seed:** $T=10$ +0.0008 / -0.0249 / -0.0152; $T=5$ +0.0114 / -0.0137 / -0.0090. On seed 0 the 20-step run was slightly better than $T=10$.
 
 **Limits.** The rule tested "no worse", not "better". $T$ and $g$ changed together. At $T=10$ the updates stay close to BP's (cosine at least 0.989 at every log), so part of the gain may come from being closer to BP. Three seeds without a collapse do not show that $T=10$ cannot collapse.
+
+# ResNet predictor at $T=10$, $g=4$, all three seeds (2026-12-25)
+
+Files: `pc_predictor-runs/a6000-cheap-rn/` (seeds 0-1, and seed 2 up to step 3705); seed 2 was finished on the lab's A4000 (`cheap_prereg.md`, amendment 3).
+
+| clean nmse | seed 0 | seed 1 | seed 2 | mean | s.d. | over BP |
+|---|---|---|---|---|---|---|
+| BP (lr $10^{-2}$) | 0.2494 | 0.2493 | 0.2496 | 0.2494 | | |
+| $T=20$, $g=12$ (earlier) | 0.3178 | 0.3342 | 0.3436 | 0.3319 | 0.0131 | +33.1% |
+| $T=10$, $g=4$ | 0.2691 | 0.3293 | 0.2992 | 0.2992 | 0.0301 | +20.0% |
+
+**Reading:** "no worse than the 20-step runs, within their seed spread" (limit 0.3450; no failed seed, no collapse log). Centred kNN 0.5455 / 0.5310 / 0.5430, mean 0.5398 (flag below 0.5240: no). $T=10$ is lower than $T=20$ on each seed, by 0.049, 0.005 and 0.044, but its spread is more than twice as large.
+
+**Seen in the logs, no verdict.** In seeds 1 and 2 the cosine to BP fell late in training (seed 1: about 0.90 from step 3600; seed 2: 0.81-0.83 from step 4400) and the loss stopped improving; in seed 0 it stayed at 0.98-0.99 at every 400th step. The median gain fell to 50-150 in seed 1 but stayed above 1000 in seed 2, so a falling gain is not needed for the loss of accuracy.
