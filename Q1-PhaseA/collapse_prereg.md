@@ -25,3 +25,14 @@ User request 2026-12-24: find the cause of the collapses. This is an exploratory
 A branch *prevents* the collapse if its loss never exceeds 0.35. A single prevented collapse is evidence about this event, not a proof of the general cause; a cause is claimed only if the quantity it acts on also leads in step 2, and the paper says that it rests on one event.
 
 **Not decided here:** a remedy run from scratch.
+
+## Amendment 1 (2026-12-27, before the run below)
+
+The CIFAR-10 seed 1 replay was not exact and did not collapse (`collapse_results.md`). User decision: look for a collapse in a new run, Tiny ImageNet seed 1 at $T=20$, $g=12$, on the lab's A4000, with the whole training state kept every 10 steps from step 10 (job `job_tiny20s1.sh`). Settings, stop rule and data order are those of `tiny_prereg.md`.
+
+**Known when this was written:** at $T=20$ the transformer collapsed on CIFAR-10 seed 1 (not in its replay) and on Tiny ImageNet seed 0 (final nmse 0.7603), and not on CIFAR-10 seeds 0 and 2; at $T=10$ (six seeds) and $T=5$ (three seeds) it never collapsed. The replay suggests that rounding-level differences decide the outcome, so this seed may well stay healthy.
+
+**The run is always finished** and reported as the second $T=20$ seed on Tiny ImageNet, whatever it does.
+
+- **It collapses** (a log or snapshot with loss > 0.35 after step 400, or median gain < 1): the snapshots are kept, and steps 2 and 3 above are done on them. The onset is the first snapshot with loss more than 1.5 times that of the BP run of the same seed at the same step (the same batch). The reference window for "leads" is the 50 steps that end 200 steps before the onset. Branches start 30-50 steps before the onset and run to 100 steps past it. The control must collapse again; if it does not, the branches cannot show what prevents a collapse, and only step 2 is reported.
+- **It does not collapse:** the snapshots are deleted, no further attempt is made unless the user decides so, and the paper reports the counts and says that the cause is unknown.
