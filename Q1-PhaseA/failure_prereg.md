@@ -35,7 +35,7 @@ Order: transformer seed 0, the inference-budget test, transformer seed 1, then t
 
 ## Measurements (steps 0, 1, 2, 5, 10, 15, 20, 30, ..., 200; one fixed batch of 32 training images, 128 predictions)
 
-1. Gain $\lambda$ (30 power iterations) and the precision used.
+1. Gain $\lambda$ (50 power iterations) and the precision used.
 2. Cosine and size of the arm's weight update against BP's gradient at the same weights: whole network and per node.
 3. **Gain push:** the cosine between an update and the direction in weight space that raises the mean $\log\lambda$ fastest. For the arm's own update, for BP's gradient at the same weights, and for the weight change actually made since the last measurement.
 4. The update at the *end point* of inference: the linearised equilibrium, solved by conjugate gradients (its remaining residual is reported). It separates "wrong destination" from "too few steps". It is an approximation at low precision, where inference leaves the linear range (small-predictor test: cosine 0.999 to a long relaxation at $\rho=30$, 0.89 at $\rho=3$); the inference-budget test is the check without it.
