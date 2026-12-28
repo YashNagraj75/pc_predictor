@@ -36,3 +36,19 @@ The CIFAR-10 seed 1 replay was not exact and did not collapse (`collapse_results
 
 - **It collapses** (a log or snapshot with loss > 0.35 after step 400, or median gain < 1): the snapshots are kept, and steps 2 and 3 above are done on them. The onset is the first snapshot with loss more than 1.5 times that of the BP run of the same seed at the same step (the same batch). The reference window for "leads" is the 50 steps that end 200 steps before the onset. Branches start 30-50 steps before the onset and run to 100 steps past it. The control must collapse again; if it does not, the branches cannot show what prevents a collapse, and only step 2 is reported.
 - **It does not collapse:** the snapshots are deleted, no further attempt is made unless the user decides so, and the paper reports the counts and says that the cause is unknown.
+
+## Amendment 2 (2026-12-28, after part of step 2, before any branch)
+
+**The run collapsed.** Loss 0.145 at step 2600 and 0.448 at step 2610; it stays there. It also had a passing rise (0.231 at step 2200, BP 0.141; back to normal by step 2400).
+
+**Seen in step 2 so far** (snapshots 2000, 2200, 2400, 2600-2800; one fixed batch of 64 images, 256 predictions). For most predictions the relaxation is normal, but the largest movement of the relaxed states, relative to the states' own size, grows: 0.15 (step 2000), 0.35 (2200), 3.4 (2400), 34 (2600). The share of PC's summed squared signal that comes from the single strongest prediction grows from 4% to 23%, and the cosine to BP falls from 0.96 to 0.75. The hidden states are still moderate at step 2600 (mean squared entry 10) and jump to 7e3 by step 2610. The 12 power iterations find at least 79% of the gain before the collapse.
+
+**Hypothesis (formed after seeing this).** Relaxation fails for a few predictions; their wrong signal is large and unlimited, and one or a few such updates break the network.
+
+**Changes to step 3.**
+- The registered onset rule (1.5 times BP's loss) is first met by the passing rise. The branches therefore use the lasting collapse: start at step 2570, 40 steps before the first collapsed snapshot, and run to step 2710.
+- BP's loss is logged only every 200 steps, so between logs the loss of the finished BP model on the same batch is the reference.
+- **New branch C:** predictions whose relaxed states moved by more than their own size at some node are left out of the update; everything else is unchanged. It tests the hypothesis directly. If fewer than 1% of the predictions are left out and the collapse is prevented, the paper may say that failed relaxations of a few predictions caused this collapse.
+- Every branch logs at each step the size of its update against BP's, the cosine, the largest movement and the number of predictions that moved by more than their size.
+- Order: control, C, S, B, M, L, G (the slowest). The rules are unchanged: a branch prevents the collapse if its loss never exceeds 0.35, and nothing is concluded from the branches unless the control collapses again.
+- The collapsed run is paused for the branches and then resumed from its latest snapshot.
