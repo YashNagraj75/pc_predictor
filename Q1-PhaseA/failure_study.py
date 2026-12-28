@@ -9,7 +9,7 @@ import train_pred_vit as TP, vit_epc as P, vit_ijepa as V, data as D
 
 ap = argparse.ArgumentParser(); ap.add_argument("mode"); ap.add_argument("out"); ap.add_argument("--arms", default="bp,std,err,both,hi,prec,ours,rescue")
 ap.add_argument("--seed", type=int, default=0); ap.add_argument("--arch", default="vit"); ap.add_argument("--steps", type=int, default=200)
-ap.add_argument("--batch", type=int, default=256); ap.add_argument("--n", type=int, default=64); ap.add_argument("--cg", type=int, default=100); ap.add_argument("--depth", type=int, default=0)
+ap.add_argument("--batch", type=int, default=256); ap.add_argument("--n", type=int, default=32); ap.add_argument("--pow", type=int, default=30); ap.add_argument("--cg", type=int, default=100); ap.add_argument("--depth", type=int, default=0)
 z = ap.parse_args(); O = f"{z.out}/{z.arch}_s{z.seed}"; os.makedirs(O, exist_ok=True)
 a = TP.ACfg(arm="spc_u1", depth=z.depth or (10 if z.arch == "vit" else 20), lr=3e-3, seed=z.seed, arch=z.arch, batch=z.batch)
 S_, E_ = "spc", "epc"
@@ -44,7 +44,7 @@ def per_pred(fn, B, chunk=16):                   # fn(cx, ci, cv, ti, tv, y) ove
     return jax.lax.map(lambda xs: F(*xs), P._chunked((ctx, *m, Y), chunk))
 
 
-def top(p, cx, ci, cv, ti, tv, iters=30):        # output gain and its output direction v: lambda = |J^T v|^2
+def top(p, cx, ci, cv, ti, tv, iters=z.pow):        # output gain and its output direction v: lambda = |J^T v|^2
     kv, row, tm = P._masks(cv, tv, p); f = lambda e: P._head(p, P.states_from_errors(p, cx, ci, cv, ti, tv, e)[-1], ti) * tm
     e0 = jnp.zeros((p.n_sub, kv.shape[0], p.pos.shape[-1])); _, jvp = jax.linearize(f, e0); _, vjp = jax.vjp(f, e0); un = lambda x: x / (jnp.linalg.norm(x) + 1e-30)
     w = un(jnp.broadcast_to(jnp.linspace(1.0, 2.0, e0[0].size).reshape(e0[0].shape), e0.shape)); w = jax.lax.fori_loop(0, iters, lambda _, w: un(vjp(jvp(w))[0]), w); v = un(jvp(w))

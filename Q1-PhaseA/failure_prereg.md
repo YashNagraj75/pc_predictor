@@ -33,12 +33,12 @@ First 200 steps of the CIFAR-10 predictor ($L=20$), same initial weights, batche
 
 Order: transformer seed 0, the inference-budget test, transformer seed 1, then the ResNet seed 0 (`bp`, `std`, `both`, `ours`).
 
-## Measurements (steps 0, 1, 2, 5, 10, 15, 20, 30, ..., 200; one fixed batch of 64 training images, 256 predictions)
+## Measurements (steps 0, 1, 2, 5, 10, 15, 20, 30, ..., 200; one fixed batch of 32 training images, 128 predictions)
 
 1. Gain $\lambda$ (30 power iterations) and the precision used.
 2. Cosine and size of the arm's weight update against BP's gradient at the same weights: whole network and per node.
 3. **Gain push:** the cosine between an update and the direction in weight space that raises the mean $\log\lambda$ fastest. For the arm's own update, for BP's gradient at the same weights, and for the weight change actually made since the last measurement.
-4. The update at the *end point* of inference: the linearised equilibrium, solved by conjugate gradients (its remaining residual is reported). It separates "wrong destination" from "too few steps".
+4. The update at the *end point* of inference: the linearised equilibrium, solved by conjugate gradients (its remaining residual is reported). It separates "wrong destination" from "too few steps". It is an approximation at low precision, where inference leaves the linear range (small-predictor test: cosine 0.999 to a long relaxation at $\rho=30$, 0.89 at $\rho=3$); the inference-budget test is the check without it.
 5. Weight change per node since the start; loss.
 
 *Inference-budget test* on `std` at steps 0, 20, 50, 100, 200: cosine to BP after $T=20$, 80, 320, 1280 state steps and 20, 80, 320 error steps, at $\rho=1$ and $\lambda/4$.
@@ -54,8 +54,10 @@ All on transformer seed 0; seed 1 and the ResNet are reported as repeats with th
 | **Q3. Is it the gain relative to the precision that destroys the signal?** | *at fixed weights* (the `std` models of steps 50, 100 and 200, errors relaxed for 20 steps): the cosine to BP is below 0.5 at $\rho=1$ and at least 0.9 at $\rho=\lambda/4$, at each of the three steps; **and** in `err` the rank correlation over the measurements between $\log(\lambda/\rho)$ and the cosine is at most $-0.8$ |
 | **Q4. Which change keeps the signal?** | an arm keeps the signal if its median cosine to BP over steps 100-200 is at least 0.9, and loses it if below 0.5 |
 | **Q5. Can a failed run be rescued?** | `rescue` has a median cosine of at least 0.9 over steps 110-200 |
-| **Q6. Wrong destination or too few steps?** | in `std`, median over steps 50-200 of the cosine at the end point: at least 0.9 means only slow inference; below 0.5 means that even finished inference is wrong. Not decided where the conjugate-gradient residual exceeds 5% |
+| **Q6. Wrong destination or too few steps?** | in `std`, median over steps 50-200 of the cosine at the end point: at least 0.9 means only slow inference; below 0.5 means that even finished inference is wrong. Not decided where the conjugate-gradient residual exceeds 5%, or if 320 error steps at $\rho=1$ (budget test) fall on the other side of the same limits |
 
 **What the paper may say.** The claim needs Q1, Q2 and Q3. If Q2 fails, the gain rises for another reason and the sentence "PC rewards gain" is dropped. If Q1 fails, the claim is dropped. Q4 decides whether precision alone, errors alone or both are needed; from the full runs we expect that only arms with both keep the signal. At step 0 the gain is already about 20 times the precision of `std` and `err`, so a healthy phase before the failure may not exist; Q3 therefore compares precisions at fixed weights instead of asking what came first.
 
 **Limits.** Early training only, one dataset, one learning rate; the equilibrium formula is linear and `std` is far from equilibrium after 20 steps, so for `std` it is a motivation and Q2 is the test. A muPC-style baseline is not part of this study.
+
+**Seen while testing the code, before any run of the study** (untrained predictors; one of 2 blocks, and the full one at steps 0 and 1): gain push of the update at $\rho=1$ and at $\lambda/4$ without multipliers +0.03 to +0.06, of BP's gradient about $-0.007$, of `ours` $-0.06$. The sign that Q2 expects was therefore already visible at the start of training.
