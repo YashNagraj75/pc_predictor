@@ -10,6 +10,7 @@ import train_pred_vit as TP, vit_epc as P, vit_ijepa as V, data as D
 ap = argparse.ArgumentParser(); ap.add_argument("run"); ap.add_argument("bp"); ap.add_argument("out")
 ap.add_argument("--from", dest="lo", type=int, default=1600); ap.add_argument("--to", dest="hi", type=int, default=3000)
 ap.add_argument("--every", type=int, default=10); ap.add_argument("--n", type=int, default=64)
+ap.add_argument("--first", default="")           # ranges to do first, e.g. 2600-2800,2000-2400
 z = ap.parse_args()
 c = json.load(open(z.run + "/train_log.json"))["cfg"]; a = TP.ACfg(**c); k, alpha = TP.ARMS[a.arm]
 vc, enc, tenc, _ = TP.load_encoders(a.v0_dir)
@@ -62,7 +63,8 @@ def upd(p, cx, ci, cv, ti, tv, Y):
 loss = lambda p, B: float(V.masked_mse(TP.predict(p, B[0], *B[1]), B[2], B[1][3]))
 out = open(z.out, "a"); done = {json.loads(l)["step"] for l in open(z.out)}; t0 = time.time()
 q = lambda x: [float(f"{v:.4g}") for v in np.quantile(np.asarray(x, np.float64), [0, .1, .5, .9, 1])]
-for s in range(z.lo, z.hi + 1, z.every):
+order = [s for r in z.first.split(",") if r for s in range(*[int(v) + i for i, v in enumerate(r.split("-"))], z.every)] + list(range(z.lo, z.hi + 1, z.every))
+for s in dict.fromkeys(order):
     f = f"{z.run}/watch/step{s:04d}.eqx"
     if s in done or not os.path.exists(f): continue
     (st, _, _), n = load(f); assert int(n) == s; p = st[0]; B = batch(s - 1)
