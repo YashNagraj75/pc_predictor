@@ -46,3 +46,27 @@ At precision 1, 64 times more inference does not bring the signal back at any st
 | $\rho=1$, errors, 25 epochs, test error | 0.678: fails as well | (200 steps only: signal lost) |
 
 The multipliers clearly bring the update closer to BP's and speed up early training. For the final error the difference is 2% on one seed, smaller than the spread between seeds: not shown. They do not make $\rho=1$ work.
+
+## Transformer seed 1 (2026-12-29, 16:05 IST)
+
+First 200 steps; the budget test for seed 1 is still queued, so A1, A2 and the fixed-weights half of Q3 are open.
+
+| original rule | seed 1 | verdict |
+|---|---|---|
+| Q1 | gain at step 200 over BP's: `std` 753, `err` 344, `hi` 274 (needed $\le3$) | no, as on seed 0 |
+| Q2 | `std` 16 of 22 (73%), `err` 5 of 22 (23%) | no, as on seed 0 |
+| Q3 | rank correlation in `err` $-0.91$ (met); fixed-weights half open | open |
+| Q4 | median cosine, steps 100-200: `std` 0.006, `err` 0.009, `prec` 0.33 (lost); `hi` 0.69 (between); `both` 0.941, `ours` 0.998 (kept) | same as seed 0 |
+| Q5 | `rescue` 0.997 | yes |
+| Q6 | end-point cosine 0.002; solver residual 0.09-0.87 | not decided |
+
+| amendment 1 | seed 1 | verdict |
+|---|---|---|
+| A1, A2 | budget test queued | open |
+| A3 | `hi`: lowest cosine 0.997 at $\lambda/\rho\le0.5$ (11 measurements), highest 0.854 at $\lambda/\rho\ge5$ (11) | **met** |
+| A4 | `rescue` median cosine 0.997; loss 0.138 against BP's 0.130 (+6.1%) | **met** |
+| A5 | early change towards gain: `std` 0.13, `err` 0.19, `both` 0.19; `bp` -0.04, `hi` -0.04 | **met** |
+
+Loss at step 200: `bp` 0.130, `ours` 0.128, `rescue` 0.138, `prec` 0.159, `hi` 0.197, `both` 0.213, `err` 0.368, `std` 0.487. `both` keeps the direction but lags in loss, more than on seed 0 (0.159).
+
+The new statement needs A1 and A3: A3 holds, A1 is open.
