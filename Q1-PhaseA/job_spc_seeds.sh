@@ -15,7 +15,7 @@ for a in vit resnet; do
   rm -rf $J/check_$a; $PY -W ignore train_pred_vit.py --arm spc_u1 $(net $a) --lr 3e-3 --epochs 25 --split full --seed 0 --max-steps 3 --out $J/check_$a > $J/check_$a.log 2>&1
   $PY -c "
 import json; x = [json.load(open(p + '/report.json'))['log'][0] for p in ('$J/check_$a', '$(old $a)_lr3e-3_e25_full_s0_T20g12')]
-d = abs(x[0]['loss'] / x[1]['loss'] - 1); print('CHECK $a', x[0]['step'], x[1]['step'], x[0]['loss'], x[1]['loss'], d); assert x[0]['step'] == x[1]['step'] and d <= 1e-3" >> $L 2>&1 || { log "check $a FAILED"; exit 5; }
+d = abs(x[0]['loss'] / x[1]['loss'] - 1); print('CHECK $a', x[0]['step'], x[1]['step'], x[0]['loss'], x[1]['loss'], d); c = abs(x[0]['cos_bp'] - x[1]['cos_bp']); print('  cosine to BP', x[0]['cos_bp'], x[1]['cos_bp']); assert x[0]['step'] == x[1]['step'] and d <= 1e-3 and c <= 1e-2" >> $L 2>&1 || { log "check $a FAILED"; exit 5; }
   touch $O/check_$a.ok
 done
 run() {  # net lr epochs split seed

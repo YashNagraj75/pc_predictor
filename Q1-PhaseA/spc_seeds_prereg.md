@@ -4,7 +4,7 @@ Asked for by the user on 2026-12-29. Standard PC (`spc_u1`: states, $\rho=1$, no
 
 ## Runs, in this order (A4000; `job_spc_seeds.sh`)
 
-0. Check: 3 steps of seed 0 with today's code must give the loss of the finished seed 0 run at step 1 (relative difference at most $10^{-3}$); else stop.
+0. Check: 3 steps of seed 0 with today's code must give the loss of the finished seed 0 run at step 1 (relative difference at most $10^{-3}$) and its update's cosine to BP (within 0.01); else stop.
 1. Learning rate $10^{-2}$, seed 0, 5 epochs, `val` split, both networks: the missing upper point of the earlier screens (3e-4 / 1e-3 / 3e-3: transformer 0.8989 / 0.9048 / 0.8283, ResNet 0.7053 / 0.7374 / 0.6676). BP's grid already goes to $10^{-2}$.
 2. Seeds 1 and 2 at $3\times10^{-3}$, 25 epochs, `full` split, all other settings as seed 0: transformer s1, ResNet s1, transformer s2, ResNet s2.
 3. Only for a network where $10^{-2}$ has the lower validation error in step 1: one full run at $10^{-2}$, seed 0. One seed only, as the user decided.
