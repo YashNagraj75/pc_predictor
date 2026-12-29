@@ -61,3 +61,25 @@ All on transformer seed 0; seed 1 and the ResNet are reported as repeats with th
 **Limits.** Early training only, one dataset, one learning rate; the equilibrium formula is linear and `std` is far from equilibrium after 20 steps, so for `std` it is a motivation and Q2 is the test. A muPC-style baseline is not part of this study.
 
 **Seen while testing the code, before any run of the study** (untrained predictors; one of 2 blocks, and the full one at steps 0 and 1): gain push of the update at $\rho=1$ and at $\lambda/4$ without multipliers +0.03 to +0.06, of BP's gradient about $-0.007$, of `ours` $-0.06$. The sign that Q2 expects was therefore already visible at the start of training.
+
+## Amendment 1 (2026-12-29, after seed 0, before any result of seed 1 was opened)
+
+Q1, Q2 and Q3 were not met on seed 0 (`failure_results.md`). The rules above stay and are applied to seed 1 and the ResNet as they are. Seed 1 was already running; only the names and sizes of its files had been seen.
+
+**New statement, formed on seed 0:** *standard PC fails because its precision is far below the output gain, so that inference settles in the wrong place, and more inference does not repair it. Relaxing states slowly is a second, separate problem.*
+
+It is tested on transformer seed 1 with these rules (seed 0 meets them all, which is how they were chosen):
+
+| | rule | seed 0 |
+|---|---|---|
+| A1 more inference does not help at $\rho=1$ | budget test on `std` at steps 50, 100, 200: cosine below 0.2 with 20 **and** 1280 state steps, and with 320 error steps | 0.002-0.056 |
+| A2 more inference does help states at $\rho=\lambda/4$ | same models, `prec`: the cosine with 320 steps exceeds that with 20 by at least 0.2 at each of the three steps | 0.32-0.39 |
+| A3 the signal is safe while the gain is below the precision | in `hi`: cosine at least 0.95 at every measurement with $\lambda/\rho\le0.5$, and below 0.9 at every one with $\lambda/\rho\ge5$ | 0.993; 0.79 |
+| A4 rescue | median cosine of `rescue` over steps 110-200 at least 0.9, and loss at step 200 within 10% of `bp`'s | 0.997; 3.5% |
+| A5 early push towards gain (exploratory on seed 0) | mean over steps 5 and 10 of the cosine between the weights' actual change and the gain direction: above 0.05 in `std`, `err` and `both`, below 0 in `bp` and `hi` | 0.13, 0.20, 0.19; -0.04, -0.03 |
+
+The new statement needs A1 and A3. The sentence "in the first steps, low-precision updates raise the gain" needs A5; it says nothing about later steps, where Q2 failed.
+
+**Job.** The budget test for seed 1 had been left out of the job although Q3 needs it; it is queued after the ResNet.
+
+**Proposed, not queued:** an arm `hi5` with errors at a fixed precision of $10^5$, no multipliers, seeds 0 and 1 (about 1 h each). If the statement is right it stays with BP for all 200 steps (gain at most 3 times BP's, cosine at least 0.99 at each measurement).

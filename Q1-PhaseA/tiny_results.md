@@ -15,3 +15,7 @@ $T=20$, $g=12$: seed 0 collapsed at about step 2000; paused at step 3900, to be 
 ## $T=20$, $g=12$, seed 0: finished (2026-12-27)
 
 Clean nmse 0.7603 (+212% over BP), centred kNN 0.007 (chance 0.005): failed. It collapsed at about step 2000 and never recovered; every log from step 2000 on counts as collapsed. Seeds 1 and 2 were not run, so the original three-seed reading at $T=20$ is "not completed".
+
+## $T=20$, $g=12$, seed 1: finished (2026-12-29)
+
+Clean nmse 0.9036 (+271% over BP), centred kNN 0.007 (chance 0.005): failed. Collapsed at step 2610 and never recovered (`collapse_results.md`). Both $T=20$ seeds that were run on Tiny ImageNet collapsed; seed 2 was not run.
