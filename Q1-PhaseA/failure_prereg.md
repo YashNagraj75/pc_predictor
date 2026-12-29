@@ -83,3 +83,22 @@ The new statement needs A1 and A3. The sentence "in the first steps, low-precisi
 **Job.** The budget test for seed 1 had been left out of the job although Q3 needs it; it is queued after the ResNet.
 
 **Proposed, not queued:** an arm `hi5` with errors at a fixed precision of $10^5$, no multipliers, seeds 0 and 1 (about 1 h each). If the statement is right it stays with BP for all 200 steps (gain at most 3 times BP's, cosine at least 0.99 at each measurement).
+
+## Amendment 2 (2026-12-29, 11:50 IST)
+
+Seen of seed 1 so far: two lines of the log of `both` (loss and gain at steps 80 and 90). Nothing else.
+
+**`hi5` is approved and queued** (seeds 0 and 1, after the ResNet and the budget test). Rule, as in amendment 1: gain at step 200 at most 3 times BP's and cosine at least 0.99 at every measurement, on both seeds. Added before the run, so that it does not rest on the gain and the direction alone: loss at step 200 within 10% of `bp`'s.
+
+**Correction to the reading of seed 0.** `hi` lost its signal at $\rho=1000$ *without* multipliers. The earlier full run at $\rho=1000$ *with* multipliers (same seed, learning rate, $T=20$, 12 power iterations) had cosine 1.000 and gain 875 at step 200, and ended at BP's error. So "a fixed precision cannot work because the gain catches up with it" is wrong as a general statement: it holds without multipliers. With them, 1000 was enough.
+
+**Proposed, not queued: what the multipliers do.** Four arms, 200 steps, seeds 0 and 1, two of them already in the study:
+
+| | without multipliers | with multipliers |
+|---|---|---|
+| $\rho=1000$, $T=20$ | `hi` | `him` (new) |
+| $\rho=\lambda/4$, $T=10$ | `nomult` (new) | `ours` |
+
+Read out: cosine and size of the update, loss, per-node cosine, gain. The multipliers help if, in both rows and on both seeds, the arm with them has the higher median cosine over steps 100-200 **and** the lower loss at step 200. For `him` seed 0 the outcome is known from the full run, so only seed 1 tests it.
+
+Whether they matter for the trained predictor needs full runs: `ours` without multipliers for 25 epochs, seeds 0-2, against the three finished runs with them (clean error 0.1995, 0.1996, 0.1984). They help if all three runs without are worse than all three with.

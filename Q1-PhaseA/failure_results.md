@@ -32,3 +32,17 @@ At precision 1, 64 times more inference does not bring the signal back at any st
 - The gain at step 200 is within 10 times BP's only in `prec` (8.0), `ours` (4.6) and `rescue` (2.4). `both` reaches 79 times BP's and still keeps the signal: a high gain alone does not destroy it.
 - The weights' actual change points towards higher gain in the first 10 steps of `std`, `err` and `both` (cosine 0.12 to 0.21) and away from it in `bp`, `hi` and `ours` (-0.01 to -0.07).
 - In `std` the early layers hardly learn: relative weight change by step 30 about 1e-4 in nodes 0 to 4 of 20 (0.001 in node 6), against 0.07 to 0.08 in BP.
+
+## Multipliers: what earlier runs already show (2026-12-29, exploratory, all seed 0, transformer, $T=20$ unless stated)
+
+| comparison | with multipliers | without |
+|---|---|---|
+| $\rho=1000$, step 200: cosine to BP, gain | 1.000, 875 (full run) | 0.685, $1.8\times10^5$ (`hi`) |
+| precision tied to the gain, steps 100-200: median cosine, update size over BP's, loss at step 200 | 0.999, 1.08, 0.140 (`ours`, $T=10$) | 0.945, 0.52, 0.159 (`both`, $T=20$) |
+| same weights (`ours`, steps 5-200, 22 measurements): median cosine | 0.996 (10 steps) | 0.919 (finished inference, linearised); lower in 22 of 22 |
+| 5 epochs, median rule, validation error at lr 3e-4 / 1e-3 / 3e-3 | 0.232 / 0.210 / 0.202 | 0.301 / 0.229 / 0.231 |
+| 25 epochs, median rule, test error, each at its own learning rate | 0.2021 | 0.2059 |
+| cosine below 0.9 at logged points of those 25-epoch runs | 1 of 27 | 14 of 26 |
+| $\rho=1$, errors, 25 epochs, test error | 0.678: fails as well | (200 steps only: signal lost) |
+
+The multipliers clearly bring the update closer to BP's and speed up early training. For the final error the difference is 2% on one seed, smaller than the spread between seeds: not shown. They do not make $\rho=1$ work.

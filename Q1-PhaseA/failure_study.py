@@ -15,6 +15,7 @@ a = TP.ACfg(arm="spc_u1", depth=z.depth or (10 if z.arch == "vit" else 20), lr=3
 S_, E_ = "spc", "epc"
 AR = {"bp": dict(m="bp"), "std": dict(m=S_, rho=1.0), "prec": dict(m=S_, k=4.0), "err": dict(m=E_, rho=1.0), "both": dict(m=E_, k=4.0), "hi": dict(m=E_, rho=1000.0),
       "ours": dict(m=E_, k=4.0, al=1.0, T=10, g=4)}; AR["rescue"] = AR["ours"]
+AR["hi5"] = dict(m=E_, rho=1e5); AR["nomult"] = dict(m=E_, k=4.0, T=10, g=4); AR["him"] = dict(m=E_, rho=1000.0, al=1.0)      # amendments 1 and 2: nomult = ours without multipliers, him = hi with them
 vc, enc, tenc, _ = TP.load_encoders(a.v0_dir); Xtr = D.IMAGE_SETS[vc.dataset](n_train=-1, n_test=2000, seed=0)[0]; spe = len(Xtr) // 256
 opt, _ = TP.optimiser(a, spe); pred0 = TP.make_predictor(vc, a); fl = lambda t: eqx.filter(t, eqx.is_inexact_array); lv = lambda t: jax.tree_util.tree_leaves(fl(t))
 grp = TP.leaf_groups(pred0); G = [f"n{j}" for j in range(pred0.n_sub)] + ["embed", "head"]
