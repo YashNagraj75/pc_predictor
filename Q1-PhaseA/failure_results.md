@@ -70,3 +70,39 @@ First 200 steps; the budget test for seed 1 is still queued, so A1, A2 and the f
 Loss at step 200: `bp` 0.130, `ours` 0.128, `rescue` 0.138, `prec` 0.159, `hi` 0.197, `both` 0.213, `err` 0.368, `std` 0.487. `both` keeps the direction but lags in loss, more than on seed 0 (0.159).
 
 The new statement needs A1 and A3: A3 holds, A1 is open.
+
+# Complete (2026-12-29, 21:50 IST): budget test of seed 1, arm `hi5`, ResNet
+
+## Transformer seed 1: the open rules
+
+| rule | seed 1 | verdict |
+|---|---|---|
+| A1 more inference does not help at $\rho=1$ (all $<0.2$) | highest of the three settings at steps 50 / 100 / 200: 0.040 / 0.006 / 0.007 | **met** |
+| A2 more state steps help at $\rho=\lambda/4$ (gain in cosine $\ge0.2$) | +0.31 / +0.31 / +0.38 (20 to 320 steps) | **met** |
+| Q3, fixed weights | $\rho=1$: 0.050 / 0.008 / 0.007 (met); $\rho=\lambda/4$: 0.793 / 0.645 / 0.807 (needed $\ge0.9$) | no, as on seed 0 |
+
+**The statement of amendment 1 needed A1 and A3: both are met on the fresh seed, and so are A2, A4 and A5.** The original Q1-Q3 stay unmet, so "standard PC raises its own gain and this destroys its signal" stays out.
+
+## `hi5` (errors, fixed $\rho=10^5$, no multipliers)
+
+| | seed 0 | seed 1 | rule |
+|---|---|---|---|
+| gain at step 200 over BP's | 1.04 | 1.01 | $\le3$ |
+| lowest cosine, 25 measurements | 1.00000 | 0.99999 | $\ge0.99$ |
+| loss at step 200 against BP's | +0.02% | +0.01% | within 10% |
+
+**Met on both seeds.** The gain never exceeded 0.8% of the precision. At this precision PC computes BP's update, as the theory says it must, so this confirms the mechanism and is no advantage over BP.
+
+## ResNet seed 0 (arms `bp`, `std`, `both`, `ours`)
+
+| | median cosine, steps 100-200 | update size over BP's | loss at step 200 | gain at step 200 over BP's |
+|---|---|---|---|---|
+| `bp` | 1 | 1 | 0.242 | 1 |
+| `std` | 0.059 (lost) | 0.009 | 0.397 | 229 |
+| `both` | 0.815 (neither kept nor lost) | 0.46 | 0.291 | 60 |
+| `ours` | 0.995 (kept) | 1.04 | 0.254 | 6.2 |
+
+- Q2 for `std`: 21 of 22 (95%), met here; it failed on both transformer seeds, and `err` was not run.
+- Q6: end-point cosine 0.033 with a solver residual of at most 2.4%: **even finished (linearised) inference is wrong**. No budget test was run on the ResNet.
+- `both` does not keep the signal by the 0.9 limit. "Matched precision and errors together are enough" therefore holds for the transformer only; on the ResNet only the full method keeps it.
+- `both` and `ours` differ in the multipliers and in $T$ (20 and 10). More steps do not explain it on the transformer: at fixed weights, 20 to 320 error steps leave the cosine at $\rho=\lambda/4$ unchanged (within 0.05).
