@@ -56,3 +56,9 @@ Statistic: clean test nmse. $g_s$ is PC seed $s$'s error over the BP mean, minus
 **Readings for $T=10$:** the table above, unchanged (fail: $g_s\ge1$, divergence or the stop rule; "similar gap": $\bar g\le0.20$).
 
 **Collapse data.** The whole training state is kept every 10 steps. If a $T=10$ seed collapses (a log after step 400 with median gain below 1 or loss above 0.35), its snapshots are kept and studied by steps 2 and 3 of `collapse_prereg.md` (branch S then becomes $T=5$), and the CIFAR-10 replay is not started before the user decides. If none collapses, the snapshots are deleted and the CIFAR-10 seed 1 replay runs next.
+
+## Amendment 2 (2027-01-01): $T=20$, seed 2
+
+Asked for by the user, so that the 20-step setting has three seeds like the 10-step one. Settings as $T=20$ seeds 0 and 1 (12 power iterations, stop rule, snapshots every 10 steps, deleted if the run does not collapse). Known before: both earlier seeds collapsed and failed (0.7603, 0.9036).
+
+**Reading.** With seed 2 the registered three-seed reading for $T=20$ is completed. Since two seeds have failed, "feasibility carries over" can no longer be reached at $T=20$, whatever seed 2 does; the paper gives all three values and the number of collapses. The main setting stays $T=10$.

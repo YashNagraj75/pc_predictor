@@ -102,3 +102,11 @@ Seen of seed 1 so far: two lines of the log of `both` (loss and gain at steps 80
 Read out: cosine and size of the update, loss, per-node cosine, gain. The multipliers help if, in both rows and on both seeds, the arm with them has the higher median cosine over steps 100-200 **and** the lower loss at step 200. For `him` seed 0 the outcome is known from the full run, so only seed 1 tests it.
 
 Whether they matter for the trained predictor needs full runs: `ours` without multipliers for 25 epochs, seeds 0-2, against the three finished runs with them (clean error 0.1995, 0.1996, 0.1984). They help if all three runs without are worse than all three with.
+
+## Amendment 3 (2027-01-01): gain-matched PC at 20 steps (`ours20`)
+
+Asked for by the user, so that every table can show our method at 20 and at 10 inference steps. `ours20` is `ours` with $T=20$ and 12 power iterations, the values of all other arms. Transformer seeds 0 and 1, ResNet seed 0; same 200 steps and measurements.
+
+**What it can show.** `both` and `ours20` differ only in the multipliers. Rule: "within the first 200 steps, the multipliers bring the update closer to BP's" if `ours20` has the higher median cosine over steps 100-200 **and** the lower loss at step 200 than `both` in all three pairs. If only one of the two holds in all three, only that one is stated. This says nothing about the final error.
+
+**Known before:** `both` has median cosines 0.945, 0.941 and 0.815 and losses 0.159, 0.213 and 0.291; `ours` ($T=10$) 0.999, 0.998, 0.995 and 0.140, 0.128, 0.254; the finished 20-step training runs log a cosine of about 0.99 at step 200. So we expect the rule to be met. (The arms `nomult` and `him` stay dropped.)
